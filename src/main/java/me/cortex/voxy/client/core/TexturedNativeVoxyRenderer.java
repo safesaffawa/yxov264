@@ -53,6 +53,11 @@ public final class TexturedNativeVoxyRenderer {
     private static final int PIPELINE_PUSH_CONSTANTS = 128;
     private static final int INITIAL_INDEX_QUADS = 65536;
     private static final int MAX_INDEX_QUADS = 1 << 21;
+    //Screen-space LOD hysteresis: a node starts subdividing at the GL threshold, but once
+    //expanded it only collapses back to its parent after its projected area falls well below
+    //that threshold. The fine state is also remembered per node across frames/offscreen to
+    //avoid parent/child flapping when the FOV or view edge moves.
+    private static final float SCREEN_LOD_COLLAPSE_HYSTERESIS = 0.35f;
 
     private final WorldEngine world;
     private final ModelBakerySubsystem modelService;
@@ -67,6 +72,7 @@ public final class TexturedNativeVoxyRenderer {
     private final java.util.HashMap<Long, Byte> builtChildExistence = new java.util.HashMap<>();
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet[] storedByLevel = new it.unimi.dsi.fastutil.longs.LongOpenHashSet[WorldEngine.MAX_LOD_LAYER + 1];
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet[] requestedByLevel = new it.unimi.dsi.fastutil.longs.LongOpenHashSet[WorldEngine.MAX_LOD_LAYER + 1];
+    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet lodExpanded = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
 
     private final ByteBuffer constants = ByteBuffer.allocateDirect(PIPELINE_PUSH_CONSTANTS).order(ByteOrder.nativeOrder());
 
@@ -133,6 +139,10 @@ public final class TexturedNativeVoxyRenderer {
     private boolean lod0OccluderLogged;
     private boolean lod3PlusLogged;
     private boolean renderRadiusLogged;
+    private boolean screenSpaceLodLogged;
+    //Reused by the CPU screen-space LOD test (render thread only).
+    private final float[] selectionScreenX8 = new float[8];
+    private final float[] selectionScreenY8 = new float[8];
 
     private static float vanillaDepthMargin() {
         try {
@@ -943,7 +953,8 @@ public final class TexturedNativeVoxyRenderer {
 
     public void renderOffscreen(Matrix4f mvp, double cameraX, double cameraY, double cameraZ, FogParameters fog,
                                 float baseProjM22, float baseProjM32,
-                                float forwardX, float forwardY, float forwardZ, int width, int height) {
+                                float forwardX, float forwardY, float forwardZ, int width, int height,
+                                float projectionM11) {
         if (this.closed || this.failed || !offscreenEnabled()) return;
         try {
             if (!this.offscreenLogged) {
@@ -959,7 +970,7 @@ public final class TexturedNativeVoxyRenderer {
             builder.withAttachment(this.offscreenDepthView, 0.0f);
             try (RenderPass pass = this.device.createCommandEncoder().createRenderPass(builder.build())) {
                 this.renderGeometry(pass, mvp, cameraX, cameraY, cameraZ, fog, baseProjM22, baseProjM32,
-                        forwardX, forwardY, forwardZ, true);
+                        forwardX, forwardY, forwardZ, true, projectionM11);
             }
             this.offscreenRenderedSinceComposite = true;
         } catch (Throwable t) {
@@ -1121,6 +1132,15 @@ public final class TexturedNativeVoxyRenderer {
         return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.lod0Occluder", "true"));
     }
 
+    private static boolean screenSpaceLodEnabled() {
+        //Match Voxy GL's hierarchical traversal: subdivide a node when its projected screen
+        //area exceeds subDivisionSize^2 pixels. The old fixed world-space refinement radii
+        //were only a low-FOV approximation and made zoomed views use LOD1/LOD2 where GL
+        //uses LOD0, which exposed LOD seams against vanilla terrain. Set false to compare
+        //against the legacy distance-based tree.
+        return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.screenSpaceLod", "true"));
+    }
+
     private void requestStoredSectionsNear(double cameraX, double cameraZ) {
         //Always scan the stored set: newly ingested sections are added on the render thread
         //by drainDirtySections even when the camera has not moved. With lod3Plus, request
@@ -1233,13 +1253,95 @@ public final class TexturedNativeVoxyRenderer {
         return nearX * nearX + nearZ * nearZ;
     }
 
+    private static float cross2(float aX, float aY, float bX, float bY) {
+        return Math.abs(aX * bY - aY * bX);
+    }
+
+    /**
+     * CPU mirror of Voxy GL's hierarchical/screenspace.glsl AABB test.
+     *
+     * <p>Returns a negative value when the section AABB is entirely outside the left/right/
+     * top/bottom frustum planes or behind the camera, {@link Float#POSITIVE_INFINITY} when
+     * it crosses the camera/near plane and needs conservative subdivision, otherwise the
+     * projected cube area in pixels squared. The area is computed from the 8 projected
+     * corners with the same 6-face cross-product formula GL uses, so zooming (which changes
+     * the projection matrix, not the viewport) automatically refines farther.</p>
+     */
+    private float nodeScreenArea(long key, int level, float[] mvp, float camX, float camY, float camZ,
+                                 int viewportWidth, int viewportHeight) {
+        float half = 16.0f * (1 << level);
+        float centerX = (WorldEngine.getX(key) << (5 + level)) + half - camX;
+        float centerY = (WorldEngine.getY(key) << (5 + level)) + half - camY;
+        float centerZ = (WorldEngine.getZ(key) << (5 + level)) + half - camZ;
+        float x0 = centerX - half, x1 = centerX + half;
+        float y0 = centerY - half, y1 = centerY + half;
+        float z0 = centerZ - half, z1 = centerZ + half;
+
+        //Matrix4f/float[16] is column-major.
+        float m00 = mvp[0], m01 = mvp[4], m02 = mvp[8],  m03 = mvp[12];
+        float m10 = mvp[1], m11 = mvp[5], m12 = mvp[9],  m13 = mvp[13];
+        float m30 = mvp[3], m31 = mvp[7], m32 = mvp[11], m33 = mvp[15];
+
+        float[] sx = this.selectionScreenX8;
+        float[] sy = this.selectionScreenY8;
+        boolean anyFront = false;
+        boolean anyBehind = false;
+        boolean allLeft = true, allRight = true, allTop = true, allBottom = true;
+        int idx = 0;
+        for (int corner = 0; corner < 8; corner++) {
+            float x = ((corner & 1) != 0) ? x1 : x0;
+            float y = ((corner & 2) != 0) ? y1 : y0;
+            float z = ((corner & 4) != 0) ? z1 : z0;
+            float clipW = m30 * x + m31 * y + m32 * z + m33;
+            if (clipW > 0.0f) {
+                anyFront = true;
+                float clipX = m00 * x + m01 * y + m02 * z + m03;
+                float clipY = m10 * x + m11 * y + m12 * z + m13;
+                allLeft &= clipX < -clipW;
+                allRight &= clipX > clipW;
+                allTop &= clipY > clipW;
+                allBottom &= clipY < -clipW;
+                float invW = 1.0f / clipW;
+                sx[idx] = (clipX * invW) * 0.5f + 0.5f;
+                sy[idx] = (clipY * invW) * 0.5f + 0.5f;
+            } else {
+                anyBehind = true;
+            }
+            idx++;
+        }
+        if (!anyFront) return -1.0f;
+        //A node straddling the camera plane can project to infinity; subdivide conservatively
+        //rather than risk culling visible geometry. It will fall back to its parent if children
+        //are unavailable.
+        if (anyBehind) return Float.POSITIVE_INFINITY;
+        if (allLeft || allRight || allTop || allBottom) return -1.0f;
+
+        //Same 6-face projected area as screenspace.glsl (corner bit order x=bit0,y=bit1,z=bit2).
+        float area = 0.0f;
+        float aX = sx[1] - sx[0], aY = sy[1] - sy[0]; //p100-p000
+        float bX = sx[2] - sx[0], bY = sy[2] - sy[0]; //p010-p000
+        float cX = sx[4] - sx[0], cY = sy[4] - sy[0]; //p001-p000
+        area += cross2(aX, aY, bX, bY);
+        area += cross2(aX, aY, cX, cY);
+        area += cross2(cX, cY, bX, bY);
+        aX = sx[6] - sx[7]; aY = sy[6] - sy[7]; //p011-p111
+        bX = sx[5] - sx[7]; bY = sy[5] - sy[7]; //p101-p111
+        cX = sx[3] - sx[7]; cY = sy[3] - sy[7]; //p110-p111
+        area += cross2(aX, aY, bX, bY);
+        area += cross2(aX, aY, cX, cY);
+        area += cross2(cX, cY, bX, bY);
+        area *= 0.5f;
+        return area * (float) Math.max(1, viewportWidth) * (float) Math.max(1, viewportHeight);
+    }
+
     /**
      * Frees LOD meshes that are beyond the current refinement radii / render radius. Without
      * this, flying around accumulates meshes in VRAM. Evicted nodes are simply requested
      * again through the normal selection tree if the camera returns.
      */
     private void maybeEvictDistantDetail(float camX, float camZ, it.unimi.dsi.fastutil.longs.LongArrayList selected,
-                                         it.unimi.dsi.fastutil.longs.LongArrayList fillers) {
+                                         it.unimi.dsi.fastutil.longs.LongArrayList fillers,
+                                         boolean screenSpaceLod, float projectionM11, int viewportHeight, float subDivisionSize) {
         float dx = camX - this.lastEvictCamX;
         float dz = camZ - this.lastEvictCamZ;
         if (!Float.isNaN(this.lastEvictCamX) && dx * dx + dz * dz < 64.0f * 64.0f && (this.renderCalls % 120) != 0) return;
@@ -1251,6 +1353,22 @@ public final class TexturedNativeVoxyRenderer {
         if (lod0Radius > 0.0f) lod1Limit = Math.max(lod1Limit, lod0Radius + 64.0f);
         if (lod1Limit > 0.0f) lod1Limit += 64.0f;
         float lod0Limit = lod0Radius > 0.0f ? lod0Radius + 128.0f : 0.0f;
+        if (screenSpaceLod && projectionM11 > 0.0f && subDivisionSize > 0.0f) {
+            //The legacy eviction radii were tuned for the old fixed-distance tree. Screen-space
+            //refinement needs LOD0/1 meshes much farther away (especially with a narrow FOV),
+            //so evicting by the old radius makes an edge node lose its fine children and fall
+            //back to the parent while turning. Retain them using the live projection scale.
+            float pixelScale = 0.5f * Math.max(1, viewportHeight) * Math.abs(projectionM11);
+            float collapseScale = (float) Math.sqrt(Math.max(0.25f, 1.0f - SCREEN_LOD_COLLAPSE_HYSTERESIS));
+            float retentionMargin = 1.5f;
+            float maxRetain = nativeRenderRadius() + 512.0f;
+            float screenLod0Limit = Math.min(maxRetain,
+                    64.0f * pixelScale / subDivisionSize * retentionMargin / collapseScale);
+            float screenLod1Limit = Math.min(maxRetain,
+                    128.0f * pixelScale / subDivisionSize * retentionMargin / collapseScale);
+            lod0Limit = Math.max(lod0Limit, screenLod0Limit);
+            lod1Limit = Math.max(lod1Limit, screenLod1Limit);
+        }
         var selectedSet = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(selected);
         for (int i = 0; i < fillers.size(); i++) selectedSet.add(fillers.getLong(i));
         var toRemove = new it.unimi.dsi.fastutil.longs.LongArrayList();
@@ -1267,6 +1385,7 @@ public final class TexturedNativeVoxyRenderer {
             int lvl = WorldEngine.getLevel(key);
             this.builtChildExistence.remove(key);
             this.requestedByLevel[lvl].remove(key);
+            this.lodExpanded.remove(key);
             NativeSectionMesh mesh = this.meshes.remove(key);
             if (mesh != null) mesh.close();
             this.evictedSections++;
@@ -1281,8 +1400,20 @@ public final class TexturedNativeVoxyRenderer {
      */
     private boolean collectNode(long key, int level, float camX, float camY, float camZ, float maskRadius,
                                 float lod1RefineRadius, float lod0RefineRadius,
+                                float[] mvp, int viewportWidth, int viewportHeight,
+                                float screenAreaThresholdPx, boolean screenSpaceLod,
                                 it.unimi.dsi.fastutil.longs.LongArrayList out,
                                 it.unimi.dsi.fastutil.longs.LongArrayList fillers) {
+        float screenArea = Float.NaN;
+        if (screenSpaceLod) {
+            screenArea = this.nodeScreenArea(key, level, mvp, camX, camY, camZ, viewportWidth, viewportHeight);
+            if (screenArea < 0.0f) {
+                //Outside the lateral/vertical view frustum (or entirely behind the camera).
+                //Treat it as covered so a parent is not forced to render just because one
+                //of its children is off-screen.
+                return true;
+            }
+        }
         Byte ceObj = this.builtChildExistence.get(key);
         if (ceObj == null) {
             this.requestSection(key, level);
@@ -1295,6 +1426,16 @@ public final class TexturedNativeVoxyRenderer {
             if (!hasMesh) {
                 //Voxy semantics: a node without a mesh must try its children.
                 wantDescend = true;
+            } else if (screenSpaceLod) {
+                //Match GL's screenspace.glsl: subdivide while the projected node area is
+                //larger than subDivisionSize^2 pixels. This uses the live projection, so
+                //FOV/zoom changes naturally choose finer LODs while zoomed. Once expanded,
+                //keep the fine state until the area falls well below the threshold. The
+                //per-node state is persistent (including while offscreen), otherwise a node
+                //at the view edge loses its state every frame and flaps parent/child.
+                boolean wasExpanded = this.lodExpanded.contains(key);
+                float threshold = screenAreaThresholdPx * (wasExpanded ? 1.0f - SCREEN_LOD_COLLAPSE_HYSTERESIS : 1.0f);
+                wantDescend = screenArea > threshold;
             } else {
                 float radius = switch (level) {
                     case 4 -> lod3RefineRadius();
@@ -1306,6 +1447,10 @@ public final class TexturedNativeVoxyRenderer {
                 wantDescend = radius > 0.0f && this.sectionWithinRefineRadius(key, camX, camZ, radius);
             }
         }
+        if (screenSpaceLod) {
+            if (wantDescend) this.lodExpanded.add(key);
+            else this.lodExpanded.remove(key);
+        }
         if (wantDescend) {
             var children = new it.unimi.dsi.fastutil.longs.LongArrayList();
             boolean allChildrenOk = true;
@@ -1313,7 +1458,8 @@ public final class TexturedNativeVoxyRenderer {
                 if ((ce & (1 << i)) == 0) continue;
                 long child = makeChildPosition(key, i);
                 if (this.sectionFullyInsideMask(child, camX, camZ, maskRadius)) continue;
-                if (!this.collectNode(child, level - 1, camX, camY, camZ, maskRadius, lod1RefineRadius, lod0RefineRadius, children, fillers)) {
+                if (!this.collectNode(child, level - 1, camX, camY, camZ, maskRadius, lod1RefineRadius, lod0RefineRadius,
+                        mvp, viewportWidth, viewportHeight, screenAreaThresholdPx, screenSpaceLod, children, fillers)) {
                     allChildrenOk = false;
                 }
             }
@@ -1335,6 +1481,8 @@ public final class TexturedNativeVoxyRenderer {
 
     private void selectSections(float camX, float camY, float camZ,
                                 float maxDistance, float vanillaDistanceSq, float maskRadius,
+                                float[] mvp, int viewportWidth, int viewportHeight,
+                                float screenAreaThresholdPx, boolean screenSpaceLod,
                                 it.unimi.dsi.fastutil.longs.LongArrayList selected,
                                 it.unimi.dsi.fastutil.longs.LongArrayList fillers) {
         float lod1Radius = lod1RefineRadius();
@@ -1347,7 +1495,8 @@ public final class TexturedNativeVoxyRenderer {
                 long root = iterator.nextLong();
                 if (useHigherRoots && !this.isStoredRoot(root, rootLvl)) continue;
                 if (!this.shouldDrawSection(root, camX, camY, camZ, maxDistance, vanillaDistanceSq)) continue;
-                this.collectNode(root, rootLvl, camX, camY, camZ, maskRadius, lod1Radius, lod0Radius, selected, fillers);
+                this.collectNode(root, rootLvl, camX, camY, camZ, maskRadius, lod1Radius, lod0Radius,
+                        mvp, viewportWidth, viewportHeight, screenAreaThresholdPx, screenSpaceLod, selected, fillers);
             }
         }
         if (!this.selectionOverlapWarned && !selected.isEmpty()) {
@@ -1404,14 +1553,14 @@ public final class TexturedNativeVoxyRenderer {
 
     public void render(RenderPass pass, Matrix4f mvp, double cameraX, double cameraY, double cameraZ, FogParameters fog,
                        float baseProjM22, float baseProjM32,
-                       float forwardX, float forwardY, float forwardZ) {
+                       float forwardX, float forwardY, float forwardZ, float projectionM11) {
         this.renderGeometry(pass, mvp, cameraX, cameraY, cameraZ, fog, baseProjM22, baseProjM32,
-                forwardX, forwardY, forwardZ, false);
+                forwardX, forwardY, forwardZ, false, projectionM11);
     }
 
     private void renderGeometry(RenderPass pass, Matrix4f mvp, double cameraX, double cameraY, double cameraZ, FogParameters fog,
                                 float baseProjM22, float baseProjM32,
-                                float forwardX, float forwardY, float forwardZ, boolean offscreen) {
+                                float forwardX, float forwardY, float forwardZ, boolean offscreen, float projectionM11) {
         if (this.closed || this.failed) return;
         this.renderCalls++;
         this.requestStoredSectionsNear(cameraX, cameraZ);
@@ -1514,6 +1663,29 @@ public final class TexturedNativeVoxyRenderer {
             this.lightmapSampler = com.mojang.blaze3d.systems.RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
         }
         mvp.get(m);
+        int selectionWidth;
+        int selectionHeight;
+        if (offscreen) {
+            selectionWidth = Math.max(1, this.offscreenWidth);
+            selectionHeight = Math.max(1, this.offscreenHeight);
+        } else {
+            var mainTarget = net.minecraft.client.Minecraft.getInstance().gameRenderer.mainRenderTarget();
+            selectionWidth = Math.max(1, mainTarget.width);
+            selectionHeight = Math.max(1, mainTarget.height);
+        }
+        float subDivisionSize = 64.0f;
+        try {
+            float configured = me.cortex.voxy.client.config.VoxyConfig.CONFIG.subDivisionSize;
+            if (configured > 0.0f && Float.isFinite(configured)) subDivisionSize = configured;
+        } catch (Throwable ignored) {
+        }
+        boolean screenSpaceLod = screenSpaceLodEnabled();
+        float screenAreaThresholdPx = subDivisionSize * subDivisionSize;
+        if (!this.screenSpaceLodLogged) {
+            this.screenSpaceLodLogged = true;
+            Logger.info("Voxy native LOD selection: " + (screenSpaceLod ? "screen-space" : "legacy-distance")
+                    + ", subDivisionSize=" + subDivisionSize + ", viewport=" + selectionWidth + "x" + selectionHeight);
+        }
         this.constants.clear();
         this.constants.asFloatBuffer().put(m);
         this.constants.position(64);
@@ -1541,8 +1713,9 @@ public final class TexturedNativeVoxyRenderer {
 
         var selection = new it.unimi.dsi.fastutil.longs.LongArrayList();
         var fillers = new it.unimi.dsi.fastutil.longs.LongArrayList();
-        this.selectSections(camX, camY, camZ, maxDistance, vanillaDistanceSq, radialMaskRadius, selection, fillers);
-        this.maybeEvictDistantDetail(camX, camZ, selection, fillers);
+        this.selectSections(camX, camY, camZ, maxDistance, vanillaDistanceSq, radialMaskRadius,
+                m, selectionWidth, selectionHeight, screenAreaThresholdPx, screenSpaceLod, selection, fillers);
+        this.maybeEvictDistantDetail(camX, camZ, selection, fillers, screenSpaceLod, projectionM11, selectionHeight, subDivisionSize);
 
         boolean skipLod2 = Boolean.getBoolean("voxy.nativeVulkan.skipLod2Render");
         int maxDrawLod = Math.max(0, Math.min(WorldEngine.MAX_LOD_LAYER, Integer.getInteger("voxy.nativeVulkan.maxDrawLod", WorldEngine.MAX_LOD_LAYER)));
@@ -1739,6 +1912,7 @@ public final class TexturedNativeVoxyRenderer {
                 + " selFar2048=" + this.diagSelectedFar2048 + " maxSelDist=" + (int) this.diagSelectedMaxNearest
                 + " subDivScale=" + subDivisionSizeScale() + " refine=[l3=" + lod3RefineRadius()
                 + ",l2=" + lod2RefineRadius() + ",l1=" + lod1RefineRadius() + ",l0=" + lod0RefineRadius() + "]"
+                + " screenLod=" + (screenSpaceLodEnabled() ? "on" : "off")
                 + (this.failed ? " FAILED" : ""));
     }
 

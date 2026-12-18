@@ -300,7 +300,7 @@ public class VoxyRenderSystem {
         this.offscreenFogParameters = currentFog != null ? currentFog : this.nativeRenderer.getLastFogParameters();
         this.nativeRenderer.renderOffscreen(mvp, cameraX, cameraY, cameraZ, this.offscreenFogParameters,
                 baseProjection.m22(), baseProjection.m32(), forwardX, forwardY, forwardZ,
-                target.width, target.height);
+                target.width, target.height, voxyProjection.m11());
     }
 
     public void renderNative(net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices matrices, FogParameters fogParameters, net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform camera, com.mojang.renderpearl.api.commands.RenderPass pass) {
@@ -356,7 +356,7 @@ public class VoxyRenderSystem {
             Logger.warn("Voxy native depth: unexpected base projection w coefficient C=" + baseProjM23 + " (expected -1), depth compatibility assumes C=-1");
         }
         this.nativeRenderer.render(pass, mvp, cameraX, cameraY, cameraZ, fogParameters,
-                baseProjM22, baseProjM32, forwardX, forwardY, forwardZ);
+                baseProjM22, baseProjM32, forwardX, forwardY, forwardZ, voxyProjection.m11());
     }
 
     public Viewport<?> setupViewport(Matrix4fc vanillaProjection, Matrix4fc modelView, FogParameters fogParameters, int width, int height, double cameraX, double cameraY, double cameraZ) {
