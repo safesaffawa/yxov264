@@ -9,10 +9,15 @@ import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
+import net.caffeinemc.mods.sodium.client.util.FogParameters;
+import net.caffeinemc.mods.sodium.client.util.FogStorage;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.world.level.Level;
 import org.jetbrains.annotations.Nullable;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -24,6 +29,7 @@ import java.util.Objects;
 public abstract class MixinLevelRenderer implements IVoxyRenderSystemHolder {
     @Unique @Nullable private WorldIdentifier identifier;
     @Unique private @Nullable VoxyRenderSystem renderer;
+    @Shadow @Final private GameRenderer gameRenderer;
 
     @Override
     public VoxyRenderSystem voxy$getRenderSystem() {
@@ -39,6 +45,11 @@ public abstract class MixinLevelRenderer implements IVoxyRenderSystemHolder {
     private void voxy$nativePreFrame(CallbackInfo ci) {
         if (this.renderer != null) {
             this.renderer.tickNativeBackend();
+            //Sodium's fog parameters for this frame are already populated by FogRenderer.setupFog,
+            //which runs before LevelRenderer.render. Use them so the offscreen pass does not lag
+            //the vanilla fog by one frame.
+            FogParameters fog = this.gameRenderer instanceof FogStorage storage ? storage.sodium$getFogParameters() : null;
+            this.renderer.renderNativeOffscreen(fog);
         }
     }
 
@@ -47,12 +58,23 @@ public abstract class MixinLevelRenderer implements IVoxyRenderSystemHolder {
     @Inject(method = "render", at = @At("RETURN"))
     private void voxy$nativeAutoCapture(CallbackInfo ci) {
         if (!Boolean.getBoolean("voxy.nativeVulkan.autoScreenshot")) return;
-        if (this.renderer == null || !this.renderer.isNativeVulkanBackend()) return;
+        boolean allowVanillaCapture = Boolean.getBoolean("voxy.nativeVulkan.allowVanillaCapture");
+        if (this.renderer == null && !allowVanillaCapture) return;
+        if (this.renderer != null && !this.renderer.isNativeVulkanBackend() && !Boolean.getBoolean("voxy.nativeVulkan.allowOpenGLCapture")) return;
         int frame = VOXY_CAPTURE_COUNTER.incrementAndGet();
         int targetFrame = Integer.getInteger("voxy.nativeVulkan.captureFrame", 240);
         if (frame != targetFrame) return;
         var mc = net.minecraft.client.Minecraft.getInstance();
-        int hash = Integer.getInteger("voxy.nativeVulkan.debugModeHash", System.getProperty("voxy.nativeVulkan.debugMode", "normal").hashCode());
+        {
+            var player = mc.player;
+            if (player != null) {
+                Logger.info("Voxy capture pose: pos=[" + player.getX() + "," + player.getY() + "," + player.getZ()
+                        + "] yaw=" + player.getYRot() + " pitch=" + player.getXRot());
+            }
+            var debug = new java.util.ArrayList<String>();
+            if (this.renderer != null) this.renderer.addDebugInfo(debug);
+            Logger.info("Voxy capture stats: " + String.join(" | ", debug));
+        }
         var temp = mc.gameRenderer.mainRenderTarget();
         int width = temp.width;
         int height = temp.height;

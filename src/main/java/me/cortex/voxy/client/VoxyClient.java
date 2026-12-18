@@ -31,11 +31,22 @@ public class VoxyClient implements ClientModInitializer {
 
     public static void initVoxyClient() {
         if (isVulkanBackend()) {
-            if (Boolean.getBoolean("voxy.nativeVulkan.experimental")) {
-                Logger.info("Voxy experimental native Vulkan renderer enabled");
+            //User request (2026-12-17): Vulkan is now a usable end-user phase. Selecting the
+            //Vulkan backend enables the native renderer without requiring a JVM flag; the old
+            //-Dvoxy.nativeVulkan.experimental flag remains as an explicit override, and
+            //-Dvoxy.nativeVulkan.enabled=false can be used to opt out and return to OpenGL.
+            boolean nativeVulkanEnabled;
+            String experimentalProperty = System.getProperty("voxy.nativeVulkan.experimental");
+            if (experimentalProperty != null) {
+                nativeVulkanEnabled = Boolean.parseBoolean(experimentalProperty);
+            } else {
+                nativeVulkanEnabled = Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.enabled", "true"));
+            }
+            if (nativeVulkanEnabled) {
+                Logger.info("Voxy native Vulkan renderer enabled");
                 VoxyCommon.setInstanceFactory(VoxyClientInstance::new);
             } else {
-                Logger.warn("Voxy is disabled on the Vulkan backend: the native Vulkan renderer is still experimental; use OpenGL for the fully textured renderer");
+                Logger.warn("Voxy native Vulkan renderer disabled by voxy.nativeVulkan.experimental/enabled; selecting Vulkan without it leaves Voxy disabled, use OpenGL for the GL renderer");
             }
             return;
         }

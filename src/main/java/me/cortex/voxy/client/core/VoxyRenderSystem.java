@@ -88,6 +88,9 @@ public class VoxyRenderSystem {
         // than timeout, we keep the world acquired
         world.acquireRef();
         Logger.info("Creating Voxy render system");
+        if (Boolean.getBoolean("voxy.debug.renderStatistics")) {
+            me.cortex.voxy.client.RenderStatistics.enabled = true;
+        }
 
         System.gc();
 
@@ -244,14 +247,6 @@ public class VoxyRenderSystem {
                     var data = view.data();
                     int[] pixels = new int[width * height];
                     for (int i = 0; i < pixels.length; i++) pixels[i] = data.getInt(i * 4);
-                    try {
-                        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
-                        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
-                            int v = pixels[y * width + x];
-                            img.setRGB(x, y, ((v & 0xFF) << 16) | (((v >> 8) & 0xFF) << 8) | ((v >> 16) & 0xFF) | (v & 0xFF000000));
-                        }
-                        javax.imageio.ImageIO.write(img, "png", new java.io.File("D:\\voxyfor263\\native-block-atlas.png"));
-                    } catch (Throwable ignored) {}
                     modelService.setNativeAtlasPixels(pixels, width, height);
                     Logger.info("Voxy native Vulkan read block atlas pixels " + width + "x" + height);
                 } catch (Throwable t) {
@@ -266,6 +261,7 @@ public class VoxyRenderSystem {
     }
 
     private static final java.util.concurrent.atomic.AtomicInteger VOXY_PROJECTION_LOGGED = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicBoolean VOXY_DEPTH_WARNING = new java.util.concurrent.atomic.AtomicBoolean();
 
     public boolean isNativeVulkanBackend() {
         return this.nativeRenderer != null;
@@ -277,8 +273,51 @@ public class VoxyRenderSystem {
         }
     }
 
+    private FogParameters offscreenFogParameters;
+    private int fogCompareCounter;
+
+    public void renderNativeOffscreen(FogParameters currentFog) {
+        if (this.nativeRenderer == null || !TexturedNativeVoxyRenderer.offscreenEnabled()) return;
+        var mc = Minecraft.getInstance();
+        var cameraState = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
+        if (!cameraState.initialized) return;
+        var baseProjection = NativeLevelProjection.get(cameraState.projectionMatrix);
+        float far = 3000 * 16;
+        float near = getVanillaRenderDistance() <= 32.0f ? 8f : 16f;
+        near = VoxyClient.disableSodiumChunkRender() ? 0.1f : near;
+        var voxyProjection = computeProjectionMat(this.properties, baseProjection, near, far);
+        var mvp = new Matrix4f(voxyProjection).mul(cameraState.viewRotationMatrix);
+        float forwardX = -cameraState.viewRotationMatrix.m02();
+        float forwardY = -cameraState.viewRotationMatrix.m12();
+        float forwardZ = -cameraState.viewRotationMatrix.m22();
+        double cameraX = cameraState.pos.x, cameraY = cameraState.pos.y, cameraZ = cameraState.pos.z;
+        if (VoxyCommon.IS_MINE_IN_ABYSS) {
+            int sector = (((int) Math.floor(cameraX) >> 4) + 512) >> 10;
+            cameraX -= sector << 14;
+            cameraY += (16 + (256 - 32 - sector * 30)) * 16;
+        }
+        var target = mc.gameRenderer.mainRenderTarget();
+        this.offscreenFogParameters = currentFog != null ? currentFog : this.nativeRenderer.getLastFogParameters();
+        this.nativeRenderer.renderOffscreen(mvp, cameraX, cameraY, cameraZ, this.offscreenFogParameters,
+                baseProjection.m22(), baseProjection.m32(), forwardX, forwardY, forwardZ,
+                target.width, target.height);
+    }
+
     public void renderNative(net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices matrices, FogParameters fogParameters, net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform camera, com.mojang.renderpearl.api.commands.RenderPass pass) {
         if (this.nativeRenderer == null) return;
+        if (TexturedNativeVoxyRenderer.offscreenEnabled()) {
+            if (Boolean.getBoolean("voxy.nativeVulkan.debugFog")) {
+                int compareFrame = ++this.fogCompareCounter;
+                if (compareFrame == 1 || compareFrame == 10 || compareFrame == 100
+                        || compareFrame == 500 || compareFrame == 1000) {
+                    Logger.info("Voxy fog compare #" + compareFrame + ": current=" + this.offscreenFogParameters
+                            + " cutout=" + fogParameters
+                            + " equal=" + java.util.Objects.equals(this.offscreenFogParameters, fogParameters));
+                }
+            }
+            this.nativeRenderer.renderComposite(pass, matrices.projection().m22(), matrices.projection().m32(), fogParameters);
+            return;
+        }
         float far = 3000 * 16;
         float near = getVanillaRenderDistance() <= 32.0f ? 8f : 16f;
         near = VoxyClient.disableSodiumChunkRender() ? 0.1f : near;
@@ -290,16 +329,34 @@ public class VoxyRenderSystem {
                     + " raw=[m00=" + rawCopy.m00() + ",m11=" + rawCopy.m11() + ",m22=" + rawCopy.m22() + ",m23=" + rawCopy.m23() + ",m32=" + rawCopy.m32() + "]"
                     + " base=[m22=" + matrices.projection().m22() + ",m23=" + matrices.projection().m23() + ",m32=" + matrices.projection().m32() + "]"
                     + " voxy=[m00=" + voxyProjection.m00() + ",m11=" + voxyProjection.m11() + ",m22=" + voxyProjection.m22() + ",m23=" + voxyProjection.m23() + ",m32=" + voxyProjection.m32() + "]"
-                    + " near=" + near + " far=" + far);
+                    + " near=" + near + " far=" + far
+                    + " baseDepth=[A=" + matrices.projection().m22() + ",B=" + matrices.projection().m32() + ",C=" + matrices.projection().m23() + "]"
+                    + " fwd=[" + (-matrices.modelView().m02()) + "," + (-matrices.modelView().m12()) + "," + (-matrices.modelView().m22()) + "]");
         }
         var mvp = new Matrix4f(voxyProjection).mul(matrices.modelView());
+        //Depth compatibility: Voxy renders with a much larger far plane than the shared vanilla depth
+        //buffer, so its native depth values are not comparable with Sodium/vanilla depth. We extract
+        //the vanilla projection's depth mapping (Vulkan is zero-to-one, reverse-Z) and the camera
+        //forward axis so the fragment shader can emit depth in the same scale as the shared buffer.
+        var baseProjection = matrices.projection();
+        float baseProjM22 = baseProjection.m22();
+        float baseProjM32 = baseProjection.m32();
+        float baseProjM23 = baseProjection.m23();
+        var modelView = matrices.modelView();
+        float forwardX = -modelView.m02();
+        float forwardY = -modelView.m12();
+        float forwardZ = -modelView.m22();
         double cameraX = camera.x, cameraY = camera.y, cameraZ = camera.z;
         if (VoxyCommon.IS_MINE_IN_ABYSS) {
             int sector = (((int) Math.floor(cameraX) >> 4) + 512) >> 10;
             cameraX -= sector << 14;
             cameraY += (16 + (256 - 32 - sector * 30)) * 16;
         }
-        this.nativeRenderer.render(pass, mvp, cameraX, cameraY, cameraZ, fogParameters);
+        if (Math.abs(baseProjM23 + 1.0f) > 1.0e-4f && VOXY_DEPTH_WARNING.compareAndSet(false, true)) {
+            Logger.warn("Voxy native depth: unexpected base projection w coefficient C=" + baseProjM23 + " (expected -1), depth compatibility assumes C=-1");
+        }
+        this.nativeRenderer.render(pass, mvp, cameraX, cameraY, cameraZ, fogParameters,
+                baseProjM22, baseProjM32, forwardX, forwardY, forwardZ);
     }
 
     public Viewport<?> setupViewport(Matrix4fc vanillaProjection, Matrix4fc modelView, FogParameters fogParameters, int width, int height, double cameraX, double cameraY, double cameraZ) {

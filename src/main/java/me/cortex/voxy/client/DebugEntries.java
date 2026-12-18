@@ -68,7 +68,7 @@ public class DebugEntries {
             previousGpuDebugEnabled ^= true;
 
             GPUTiming.INSTANCE.setEnabled(previousGpuDebugEnabled);
-            RenderStatistics.enabled = previousGpuDebugEnabled;
+            RenderStatistics.enabled = previousGpuDebugEnabled || Boolean.getBoolean("voxy.debug.renderStatistics");
             var renderer = Minecraft.getInstance().levelExtractor;
             if (renderer!=null)renderer.allChanged();
         }

@@ -39,6 +39,7 @@ public final class NativeQuadDecoder {
         long address = built.geometryBuffer.address;
         long byteSize = built.geometryBuffer.size;
         boolean debugThis = DEBUG_DECODE.compareAndSet(false, true);
+        boolean greedyMergeEnabled = !Boolean.getBoolean("voxy.nativeVulkan.disableGreedyMerge");
         int debugCount = 0;
         for (long offset = 0; offset + 8 <= byteSize; offset += 8) {
             long quad = MemoryUtil.memGetLong(address + offset);
@@ -90,12 +91,12 @@ public final class NativeQuadDecoder {
             }
 
             int light = (int) ((quad >> 55) & 0xFFL);
-            float lum = Math.max((light >> 4) & 15, light & 15) / 15.0f;
             float directional = isShaded ? faceTint(cardinal, face) : cardinal.up();
-            float brightness = Math.min(1.0f, (0.38f + 0.62f * lum) * directional);
-            int lightByte = Math.max(0, Math.min(255, (int) (brightness * 255.0f)));
+            int directionalByte = Math.max(0, Math.min(255, (int) (directional * 255.0f + 0.5f)));
             int tintMode = tinted ? tintState : 0;
-            int vertexFlags = (alphaDiscard ? 1 : 0) | (tintMode << 1) | (face << 3);
+            int vertexFlags = (alphaDiscard ? 1 : 0) | (tintMode << 1) | (face << 3) | ((lvl & 7) << 6)
+                    //Reserved for the future SSAO metadata: opaque shaded faces get AO.
+                    | ((isShaded && !isTranslucent) ? (1 << 19) : 0);
             if (debugThis && debugCount++ < 12) {
                 me.cortex.voxy.common.Logger.info("Voxy native quad dbg: model=" + modelId + " face=" + face + " fd=0x" + Integer.toHexString(faceData)
                         + " size=" + sizeU + "x" + sizeV + " pos=" + (int) posX + "," + (int) posY + "," + (int) posZ
@@ -108,30 +109,68 @@ public final class NativeQuadDecoder {
             int atlasTileY = (modelId / NativeModelStorage.ATLAS_COLUMNS) * NativeModelStorage.TILE_HEIGHT;
             float faceTileX = atlasTileX + (face >> 1) * 16;
             float faceTileY = atlasTileY + (face & 1) * 16;
+            int faceTileXI = ((int) faceTileX) >> 4;
+            int faceTileYI = ((int) faceTileY) >> 4;
+            //Voxy's mesher already merged equal neighbouring faces into one quad of sizeU x sizeV.
+            //Keep that merge for full model-face tiles: emit one quad and let the fragment shader
+            //tile the face texture per cell. Partial model faces (non-full-tile faces) stay on
+            //the old expanded path; full-tile cutout/translucent faces use the same tiled path.
+            boolean fullFace = (faceData & 0x0F) == 0
+                    && ((faceData >> 4) & 0x0F) == 0x0F
+                    && ((faceData >> 8) & 0x0F) == 0
+                    && ((faceData >> 12) & 0x0F) == 0x0F;
+            boolean greedy = greedyMergeEnabled && fullFace && (sizeU > 1 || sizeV > 1)
+                    && faceTileXI >= 0 && faceTileXI < 128 && faceTileYI >= 0 && faceTileYI < 512;
+            int greedyFlags = vertexFlags | ((faceTileYI & 0x1FF) << 9) | (1 << 18);
+            VertexSink sink = isTranslucent ? translucent : opaque;
 
-            for (int cellU = 0; cellU < sizeU; cellU++) {
-                for (int cellV = 0; cellV < sizeV; cellV++) {
-                    VertexSink sink = isTranslucent ? translucent : opaque;
-                    sink.ensure(128);
-                    for (int corner = 0; corner < 4; corner++) {
-                        float u = (corner >> 1) & 1;
-                        float v = corner & 1;
-                        float localX = baseX + swizzleX(axis, cellU + endU * u, cellV + endV * v, 0.0f);
-                        float localY = baseY + swizzleY(axis, cellU + endU * u, cellV + endV * v, 0.0f);
-                        float localZ = baseZ + swizzleZ(axis, cellU + endU * u, cellV + endV * v, 0.0f);
-                        float worldX = originX + localX * scale;
-                        float worldY = originY + localY * scale;
-                        float worldZ = originZ + localZ * scale;
-                        float texelU = (offU + endU * u) * 16.0f;
-                        float texelV = (offV + endV * v) * 16.0f;
-                        float atlasU = (faceTileX + texelU) / NativeModelStorage.ATLAS_WIDTH;
-                        float atlasV = (faceTileY + texelV) / NativeModelStorage.ATLAS_HEIGHT;
-                        if (debugThis && corner == 0 && debugCount <= 4) {
-                            me.cortex.voxy.common.Logger.info("Voxy native quad uv dbg: model=" + modelId + " face=" + face + " world=" + worldX + "," + worldY + "," + worldZ
-                                    + " texel=" + texelU + "," + texelV + " atlasUV=" + atlasU + "," + atlasV
-                                    + " faceTile=" + faceTileX + "," + faceTileY);
+            if (greedy) {
+                //The merged quad's extent is the union of the expanded cells; the uv passed to
+                //the shader is in block units so the shader can repeat the 16px face tile.
+                float extentU = (sizeU - 1) + endU;
+                float extentV = (sizeV - 1) + endV;
+                sink.ensure(128);
+                for (int corner = 0; corner < 4; corner++) {
+                    float u = (corner >> 1) & 1;
+                    float v = corner & 1;
+                    float localX = baseX + swizzleX(axis, extentU * u, extentV * v, 0.0f);
+                    float localY = baseY + swizzleY(axis, extentU * u, extentV * v, 0.0f);
+                    float localZ = baseZ + swizzleZ(axis, extentU * u, extentV * v, 0.0f);
+                    float worldX = originX + localX * scale;
+                    float worldY = originY + localY * scale;
+                    float worldZ = originZ + localZ * scale;
+                    if (debugThis && debugCount++ < 12) {
+                        me.cortex.voxy.common.Logger.info("Voxy native greedy quad dbg: model=" + modelId + " face=" + face
+                                + " size=" + sizeU + "x" + sizeV + " tile=" + faceTileXI + "," + faceTileYI
+                                + " flags=" + greedyFlags);
+                    }
+                    sink.vertex(worldX, worldY, worldZ, sizeU * u, sizeV * v, light, directionalByte,
+                            tintR, tintG, tintB, greedyFlags, faceTileXI);
+                }
+            } else {
+                for (int cellU = 0; cellU < sizeU; cellU++) {
+                    for (int cellV = 0; cellV < sizeV; cellV++) {
+                        sink.ensure(128);
+                        for (int corner = 0; corner < 4; corner++) {
+                            float u = (corner >> 1) & 1;
+                            float v = corner & 1;
+                            float localX = baseX + swizzleX(axis, cellU + endU * u, cellV + endV * v, 0.0f);
+                            float localY = baseY + swizzleY(axis, cellU + endU * u, cellV + endV * v, 0.0f);
+                            float localZ = baseZ + swizzleZ(axis, cellU + endU * u, cellV + endV * v, 0.0f);
+                            float worldX = originX + localX * scale;
+                            float worldY = originY + localY * scale;
+                            float worldZ = originZ + localZ * scale;
+                            float texelU = (offU + endU * u) * 16.0f;
+                            float texelV = (offV + endV * v) * 16.0f;
+                            float atlasU = (faceTileX + texelU) / NativeModelStorage.ATLAS_WIDTH;
+                            float atlasV = (faceTileY + texelV) / NativeModelStorage.ATLAS_HEIGHT;
+                            if (debugThis && corner == 0 && debugCount <= 4) {
+                                me.cortex.voxy.common.Logger.info("Voxy native quad uv dbg: model=" + modelId + " face=" + face + " world=" + worldX + "," + worldY + "," + worldZ
+                                        + " texel=" + texelU + "," + texelV + " atlasUV=" + atlasU + "," + atlasV
+                                        + " faceTile=" + faceTileX + "," + faceTileY);
+                            }
+                            sink.vertex(worldX, worldY, worldZ, atlasU, atlasV, light, directionalByte, tintR, tintG, tintB, vertexFlags, 0);
                         }
-                        sink.vertex(worldX, worldY, worldZ, atlasU, atlasV, lightByte, tintR, tintG, tintB, vertexFlags);
                     }
                 }
             }
@@ -193,15 +232,18 @@ public final class NativeQuadDecoder {
             this.data[this.size++] = (byte) (bits >> 24);
         }
 
-        void vertex(float x, float y, float z, float u, float v, int light, int tintR, int tintG, int tintB, int flags) {
+        void vertex(float x, float y, float z, float u, float v, int lightIndex, int directional, int tintR, int tintG, int tintB, int flags, int tileX) {
             this.putFloat(x);
             this.putFloat(y);
             this.putFloat(z);
             this.putFloat(u);
             this.putFloat(v);
-            this.data[this.size++] = (byte) light;
-            this.data[this.size++] = (byte) light;
-            this.data[this.size++] = (byte) light;
+            //RGBA8 light attribute: r = raw block/sky light index (hi nibble block, lo nibble sky),
+            //g = directional face shading, b = atlas face-tile X index (only used by greedy-tiled
+            //quads; 0 otherwise), a = vertex alpha (used by the translucent pipeline).
+            this.data[this.size++] = (byte) lightIndex;
+            this.data[this.size++] = (byte) directional;
+            this.data[this.size++] = (byte) tileX;
             this.data[this.size++] = (byte) 255;
             this.data[this.size++] = (byte) tintR;
             this.data[this.size++] = (byte) tintG;
