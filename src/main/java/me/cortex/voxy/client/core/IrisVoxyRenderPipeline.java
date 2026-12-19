@@ -44,7 +44,26 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
         this.data.thePipeline = this;
 
-        //Bind the drawbuffers
+        if (data.getUniforms() != null) {
+            this.shaderUniforms = new GlBuffer(data.getUniforms().size());
+        } else {
+            this.shaderUniforms = null;
+        }
+
+        if (!this.data.skipShaderDepthHackFix) {
+            this.shaderDepthHackFixTransformBlit = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/noop.frag");
+        } else {
+            this.shaderDepthHackFixTransformBlit = null;
+        }
+
+        this.depthBlit = new FullscreenBlit(properties, "voxy:post/blit_texture_depth_cutout.frag");
+    }
+
+    /**
+     * Kept separate from the constructor so a failed attachment setup can be caught, cleaned up and
+     * fall back to the normal Voxy pipeline without leaking half-constructed GL objects.
+     */
+    public void initFramebuffers() {
         var oDT = this.data.opaqueDrawTargets;
         int[] binding = new int[oDT.length];
         for (int i = 0; i < oDT.length; i++) {
@@ -63,20 +82,6 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
 
         this.fb.framebuffer.verify();
         this.fbTranslucent.framebuffer.verify();
-
-        if (data.getUniforms() != null) {
-            this.shaderUniforms = new GlBuffer(data.getUniforms().size());
-        } else {
-            this.shaderUniforms = null;
-        }
-
-        if (!this.data.skipShaderDepthHackFix) {
-            this.shaderDepthHackFixTransformBlit = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/noop.frag");
-        } else {
-            this.shaderDepthHackFixTransformBlit = null;
-        }
-
-        this.depthBlit = new FullscreenBlit(properties, "voxy:post/blit_texture_depth_cutout.frag");
     }
 
     @Override

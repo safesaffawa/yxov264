@@ -37,8 +37,11 @@ import static org.lwjgl.opengl.GL43C.GL_SHADER_STORAGE_BUFFER;
 
 public class IrisVoxyRenderPipelineData {
     public IrisVoxyRenderPipeline thePipeline;
-    public final int[] opaqueDrawTargets;
-    public final int[] translucentDrawTargets;
+    public int[] opaqueDrawTargets;
+    public int[] translucentDrawTargets;
+    private final IrisRenderingPipeline irisPipeline;
+    private final int[] opaqueTargetIndices;
+    private final int[] translucentTargetIndices;
     private final String opaquePatch;
     private final String translucentPatch;
     private final StructLayout uniforms;
@@ -53,7 +56,10 @@ public class IrisVoxyRenderPipelineData {
     public final boolean skipShaderDepthHackFix;
     public final boolean useDynamicFarPlane;
 
-    private IrisVoxyRenderPipelineData(IrisShaderPatch patch, int[] opaqueDrawTargets, int[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet) {
+    private IrisVoxyRenderPipelineData(IrisShaderPatch patch, IrisRenderingPipeline irisPipeline, int[] opaqueTargetIndices, int[] translucentTargetIndices, int[] opaqueDrawTargets, int[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet) {
+        this.irisPipeline = irisPipeline;
+        this.opaqueTargetIndices = opaqueTargetIndices;
+        this.translucentTargetIndices = translucentTargetIndices;
         this.opaqueDrawTargets = opaqueDrawTargets;
         this.translucentDrawTargets = translucentDrawTargets;
         this.opaquePatch = patch.getPatchOpaqueSource();
@@ -101,13 +107,27 @@ public class IrisVoxyRenderPipelineData {
 
         var ssboSet = createSSBOLayouts(patch.getSSBOs(), ssboHolder);
 
-        var opaqueDrawTargets = getDrawBuffers(patch.getOpqaueTargets(), ipipe.getFlippedAfterPrepare(), ((IrisRenderingPipelineAccessor)ipipe).getRenderTargets());
-        var translucentDrawTargets = getDrawBuffers(patch.getTranslucentTargets(), ipipe.getFlippedAfterPrepare(), ((IrisRenderingPipelineAccessor)ipipe).getRenderTargets());
+        int[] opaqueTargetIndices = patch.getOpqaueTargets();
+        int[] translucentTargetIndices = patch.getTranslucentTargets();
+        var opaqueDrawTargets = getDrawBuffers(opaqueTargetIndices, ipipe.getFlippedAfterPrepare(), ((IrisRenderingPipelineAccessor)ipipe).getRenderTargets());
+        var translucentDrawTargets = getDrawBuffers(translucentTargetIndices, ipipe.getFlippedAfterPrepare(), ((IrisRenderingPipelineAccessor)ipipe).getRenderTargets());
 
 
 
         //TODO: need to transform the string patch with the uniform decleration aswell as sampler declerations
-        return new IrisVoxyRenderPipelineData(patch, opaqueDrawTargets, translucentDrawTargets, uniforms, patch.createBlendSetup(), imageSet, ssboSet);
+        return new IrisVoxyRenderPipelineData(patch, ipipe, opaqueTargetIndices, translucentTargetIndices, opaqueDrawTargets, translucentDrawTargets, uniforms, patch.createBlendSetup(), imageSet, ssboSet);
+    }
+
+    /**
+     * Iris can recreate render target GPU textures while its pipeline object stays alive.
+     * Refresh the cached GL texture names before the Voxy pipeline is rebuilt, otherwise the
+     * framebuffer attachments can point at deleted texture names.
+     */
+    public void refreshDrawTargets() {
+        RenderTargets renderTargets = ((IrisRenderingPipelineAccessor) this.irisPipeline).getRenderTargets();
+        var flipped = this.irisPipeline.getFlippedAfterPrepare();
+        this.opaqueDrawTargets = getDrawBuffers(this.opaqueTargetIndices, flipped, renderTargets);
+        this.translucentDrawTargets = getDrawBuffers(this.translucentTargetIndices, flipped, renderTargets);
     }
 
     private static int[] getDrawBuffers(int[] targets, ImmutableSet<Integer> stageWritesToAlt, RenderTargets rt) {

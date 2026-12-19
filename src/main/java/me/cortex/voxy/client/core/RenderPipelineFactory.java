@@ -5,6 +5,7 @@ import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTra
 import me.cortex.voxy.client.core.rendering.hierachical.NodeCleaner;
 import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.client.iris.IGetIrisVoxyPipelineData;
+import me.cortex.voxy.client.mixin.iris.IrisRenderingPipelineAccessor;
 import me.cortex.voxy.common.Logger;
 import net.irisshaders.iris.Iris;
 
@@ -33,12 +34,31 @@ public class RenderPipelineFactory {
             if (pipeData == null) {
                 return null;
             }
+            if (irisPipe instanceof IrisRenderingPipelineAccessor accessor && accessor.isDestroyed()) {
+                Logger.warn("Voxy iris pipeline creation skipped: Iris pipeline is being destroyed; using normal pipeline");
+                return null;
+            }
+            if (pipeData.thePipeline != null) {
+                Logger.warn("Voxy iris pipeline data is already bound; using normal pipeline");
+                return null;
+            }
             Logger.info("Creating voxy iris render pipeline");
+            IrisVoxyRenderPipeline pipeline = null;
             try {
-                return new IrisVoxyRenderPipeline(properties, pipeData, nodeManager, nodeCleaner, traversal, frexSupplier);
+                //Iris may have recreated its render targets since the Voxy pipeline data was built.
+                pipeData.refreshDrawTargets();
+                pipeline = new IrisVoxyRenderPipeline(properties, pipeData, nodeManager, nodeCleaner, traversal, frexSupplier);
+                pipeline.initFramebuffers();
+                return pipeline;
             } catch (Exception e) {
-                Logger.error("Failed to create iris render pipeline", e);
-                IrisUtil.disableIrisShaders();
+                if (pipeline != null) {
+                    try {
+                        pipeline.free();
+                    } catch (Exception cleanupError) {
+                        Logger.warn("Failed to clean up incomplete Voxy iris pipeline", cleanupError);
+                    }
+                }
+                Logger.warn("Failed to create iris render pipeline, using normal pipeline", e);
                 return null;
             }
         }

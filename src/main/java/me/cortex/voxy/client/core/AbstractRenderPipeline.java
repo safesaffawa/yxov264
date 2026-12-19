@@ -231,7 +231,9 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     protected void free0() {
         this.scratchFramebuffer.free();
         this.fb.free();
-        this.sectionRenderer.free();
+        if (this.sectionRenderer != null) {
+            this.sectionRenderer.free();
+        }
         this.depthStencilSetup.delete();
         super.free0();
     }
