@@ -2,54 +2,51 @@ package me.cortex.voxy.client.iris;
 
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.gl.sampler.SamplerHolder;
-import net.irisshaders.iris.gl.texture.TextureType;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
+import net.minecraft.client.Minecraft;
 
 public class VoxySamplers {
     public static void addSamplers(IrisRenderingPipeline pipeline, SamplerHolder samplers) {
-        var patchData = ((IGetVoxyPatchData)pipeline).voxy$getPatchData();
-        if (patchData != null) {
-            String[] opaqueNames = new String[]{"vxDepthTexOpaque"};
-            String[] translucentNames = new String[]{"vxDepthTexTrans"};
-            /*
-            if (IrisShaderPatch.IMPERSONATE_DISTANT_HORIZONS) {
-                opaqueNames = new String[]{"vxDepthTexOpaque", "dhDepthTex1"};
-                translucentNames = new String[]{"vxDepthTexTrans", "dhDepthTex", "dhDepthTex0"};
-            }*/
+        var patchData = ((IGetVoxyPatchData) pipeline).voxy$getPatchData();
+        if (patchData == null) return;
 
-            //TODO replace ()->0 with the actual depth texture id
-            samplers.addDynamicSampler(TextureType.TEXTURE_2D, () -> {
-                var pipeData = ((IGetIrisVoxyPipelineData)pipeline).voxy$getPipelineData();
-                if (pipeData == null) {
-                    return 0;
-                }
-                if (pipeData.thePipeline == null) {
-                    return 0;
-                }
+        samplers.addTextureSampler(new SamplerHolder.TextureBinding("voxy/opaqueDepth",
+                        VoxySamplers::getOpaqueDepthView, () -> GlSampler.MIPPED_NEAREST_NEAREST),
+                false, "vxDepthTexOpaque");
 
-                //In theory the first frame could be null
-                var dt = pipeData.thePipeline.fb.getDepthTex();
-                if (dt == null) {
-                    return 0;
-                }
-                return dt.id;
-            }, ()->GlSampler.MIPPED_NEAREST_NEAREST, opaqueNames);
+        samplers.addTextureSampler(new SamplerHolder.TextureBinding("voxy/translucentDepth",
+                        VoxySamplers::getTranslucentDepthView, () -> GlSampler.MIPPED_NEAREST_NEAREST),
+                false, "vxDepthTexTrans");
+    }
 
-            samplers.addDynamicSampler(TextureType.TEXTURE_2D, () -> {
-                var pipeData = ((IGetIrisVoxyPipelineData)pipeline).voxy$getPipelineData();
-                if (pipeData == null) {
-                    return 0;
-                }
-                if (pipeData.thePipeline == null) {
-                    return 0;
-                }
-                //In theory the first frame could be null
-                var dt = pipeData.thePipeline.fbTranslucent.getDepthTex();
-                if (dt == null) {
-                    return 0;
-                }
-                return dt.id;
-            }, ()->GlSampler.MIPPED_NEAREST_NEAREST, translucentNames);
+    private static com.mojang.blaze3d.pipeline.RenderTarget getMainTarget() {
+        return Minecraft.getInstance().gameRenderer.mainRenderTarget();
+    }
+
+    private static com.mojang.renderpearl.api.textures.GpuTextureView getOpaqueDepthView() {
+        var current = net.irisshaders.iris.Iris.getPipelineManager().getPipelineNullable();
+        if (current instanceof IGetIrisVoxyPipelineData pipeline) {
+            var data = pipeline.voxy$getPipelineData();
+            if (data != null && data.thePipeline != null) {
+                var view = data.thePipeline.fb.getIrisView();
+                if (view != null) return view;
+            }
         }
+        var main = getMainTarget();
+        return main == null ? null : main.getDepthTextureView();
+    }
+
+    private static com.mojang.renderpearl.api.textures.GpuTextureView getTranslucentDepthView() {
+        var current = net.irisshaders.iris.Iris.getPipelineManager().getPipelineNullable();
+        if (current instanceof IGetIrisVoxyPipelineData pipeline) {
+            var data = pipeline.voxy$getPipelineData();
+            if (data != null && data.thePipeline != null) {
+                var view = data.thePipeline.fbTranslucent.getIrisView();
+                if (view != null) return view;
+            }
+        }
+        var main = getMainTarget();
+        return main == null ? null : main.getDepthTextureView();
     }
 }
+

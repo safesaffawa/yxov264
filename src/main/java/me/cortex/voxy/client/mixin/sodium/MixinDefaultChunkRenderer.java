@@ -71,7 +71,9 @@ public abstract class MixinDefaultChunkRenderer extends ShaderChunkRenderer {
                 if (IrisUtil.USED_IRIS_VIEWPORT) {
                     viewport = renderer.getViewport();
                     IrisUtil.USED_IRIS_VIEWPORT = false;
-                } else {
+                }
+                //Iris can hand us a viewport that has not been sized for this pass yet; rebuild it from the actual target instead of rendering with a zero-sized viewport
+                if (viewport == null || viewport.width <= 0 || viewport.height <= 0) {
                     viewport = renderer.setupViewport(matrices.projection(), matrices.modelView(), fogParameters, target.width, target.height, camera.x, camera.y, camera.z);
                 }
                 renderer.renderOpaque(viewport, ((GlTextureView)target.getDepthTextureView()).glId(), ((GlTextureView)target.getColorTextureView()).glId());

@@ -24,7 +24,9 @@ public class IrisUtil {
     public static CapturedViewportParameters CAPTURED_VIEWPORT_PARAMETERS;
 
     public static final boolean IRIS_INSTALLED = FabricLoader.getInstance().isModLoaded("iris");
-    public static final boolean SHADER_SUPPORT = true;//System.getProperty("voxy.enableExperimentalIrisPipeline", "false").equalsIgnoreCase("true");
+    //Iris 26.4 no longer lets Voxy's shader-pack hook work correctly (Photon's VOXY path renders the first-person hand black).
+    //Keep Voxy running through its normal pipeline while shaders are enabled instead of exposing a broken integration.
+    public static final boolean SHADER_SUPPORT = false;
 
 
     private static boolean irisShadowActive0() {
