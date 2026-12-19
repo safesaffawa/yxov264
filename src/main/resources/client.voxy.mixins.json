@@ -8,6 +8,7 @@
     "flashback.MixinFlashbackRecorder",
     "iris.DepthTransformerAccessor",
     "iris.IrisRenderingPipelineAccessor",
+    "iris.MixinIncludeProcessor",
     "iris.MixinIris",
     "iris.MixinIrisRenderingPipeline",
     "iris.MixinIrisSamplers",
