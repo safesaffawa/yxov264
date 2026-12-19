@@ -6,8 +6,11 @@ import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.toasts.SystemToast;
+import net.minecraft.network.chat.Component;
 
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -20,6 +23,9 @@ import java.util.function.Function;
 public class VoxyClient implements ClientModInitializer {
     private static final HashSet<String> FREX = new HashSet<>();
     private static FileLock EXCLUSIVE_LOCK;
+    private static final SystemToast.SystemToastId VULKAN_DISABLED_TOAST_ID = new SystemToast.SystemToastId(30000L);
+    private static volatile boolean vulkanDisabledToastPending;
+    private static boolean vulkanDisabledToastShown;
 
     public static boolean isVulkanBackend() {
         try {
@@ -31,23 +37,10 @@ public class VoxyClient implements ClientModInitializer {
 
     public static void initVoxyClient() {
         if (isVulkanBackend()) {
-            //User request (2026-12-17): Vulkan is now a usable end-user phase. Selecting the
-            //Vulkan backend enables the native renderer without requiring a JVM flag; the old
-            //-Dvoxy.nativeVulkan.experimental flag remains as an explicit override, and
-            //-Dvoxy.nativeVulkan.enabled=false can be used to opt out and return to OpenGL.
-            boolean nativeVulkanEnabled;
-            String experimentalProperty = System.getProperty("voxy.nativeVulkan.experimental");
-            if (experimentalProperty != null) {
-                nativeVulkanEnabled = Boolean.parseBoolean(experimentalProperty);
-            } else {
-                nativeVulkanEnabled = Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.enabled", "true"));
-            }
-            if (nativeVulkanEnabled) {
-                Logger.info("Voxy native Vulkan renderer enabled");
-                VoxyCommon.setInstanceFactory(VoxyClientInstance::new);
-            } else {
-                Logger.warn("Voxy native Vulkan renderer disabled by voxy.nativeVulkan.experimental/enabled; selecting Vulkan without it leaves Voxy disabled, use OpenGL for the GL renderer");
-            }
+            //Voxy's renderer is OpenGL-only. Do not install an instance factory so no Voxy
+            //instance, LOD ingestion or renderer can start on the Vulkan backend.
+            vulkanDisabledToastPending = true;
+            Logger.warn("Voxy cannot run on the Vulkan backend; Voxy is disabled. Switch Minecraft to the OpenGL backend to use Voxy.");
             return;
         }
         Capabilities.init();//Ensure clinit is called
@@ -96,6 +89,16 @@ public class VoxyClient implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
             if (VoxyCommon.isAvailable()) {
                 dispatcher.register(VoxyCommands.register());
+            }
+        });
+
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (vulkanDisabledToastPending && !vulkanDisabledToastShown) {
+                vulkanDisabledToastShown = true;
+                SystemToast.add(client.gui.toastManager(), VULKAN_DISABLED_TOAST_ID,
+                        Component.literal("Voxy无法运行在Vulkan后端"),
+                        null);
+                Logger.warn("Voxy disabled on Vulkan backend; displayed the OpenGL-required toast");
             }
         });
 
