@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core;
 
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.device.GpuDevice;
@@ -49,15 +50,27 @@ import java.util.concurrent.atomic.AtomicInteger;
  * renders them with the baked block model texture atlas on Minecraft's shared VkDevice.
  */
 public final class TexturedNativeVoxyRenderer {
-    private static final int VERTEX_STRIDE = 32;
     private static final int PIPELINE_PUSH_CONSTANTS = 128;
     private static final int INITIAL_INDEX_QUADS = 65536;
     private static final int MAX_INDEX_QUADS = 1 << 21;
+    //Global geometry storage for GPU indirect draws. Quads are RG32_UINT texels (8 bytes each);
+    //section headers are three RG32_UINT texels (origin xyz/lod, quad offset/count).
+    private static final int GLOBAL_QUAD_CAPACITY = Integer.getInteger("voxy.nativeVulkan.globalQuadCapacityQuads", 1 << 23);
+    private static final int GLOBAL_HEADER_CAPACITY = Integer.getInteger("voxy.nativeVulkan.globalHeaderCapacity", 1 << 16);
+    //GPU model/colour data layout: [6 cardinal light floats + 2 pad][model 16-word records][65536 colour words].
+    private static final int MODEL_DATA_HEADER_WORDS = 8;
+    private static final int MODEL_DATA_COLOUR_OFFSET = MODEL_DATA_HEADER_WORDS
+            + NativeModelStorage.MAX_MODELS * NativeModelStorage.MODEL_WORDS;
+    private static final int MODEL_DATA_WORDS = MODEL_DATA_COLOUR_OFFSET + NativeModelStorage.COLOUR_COUNT;
     //Screen-space LOD hysteresis: a node starts subdividing at the GL threshold, but once
     //expanded it only collapses back to its parent after its projected area falls well below
     //that threshold. The fine state is also remembered per node across frames/offscreen to
     //avoid parent/child flapping when the FOV or view edge moves.
     private static final float SCREEN_LOD_COLLAPSE_HYSTERESIS = 0.35f;
+    //GPU traversal samples Hi-Z level 4 (a 16x16 footprint at 854x480). Generating deeper
+    //levels is pure per-frame render-pass overhead until adaptive mip selection is wired in.
+    private static final int HIZ_MAX_LEVELS = 4;
+    private static final int GPU_TRAVERSAL_MAX_NODES = 32768;
 
     private final WorldEngine world;
     private final ModelBakerySubsystem modelService;
@@ -65,11 +78,13 @@ public final class TexturedNativeVoxyRenderer {
     private final NativeModelStorage modelStorage;
     private final GpuDevice device;
 
-    private final ConcurrentHashMap<Long, NativeSectionMesh> meshes = new ConcurrentHashMap<>();
+    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<NativeSectionMesh> meshes =
+            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
     private final ConcurrentLinkedQueue<BuiltSection> builtQueue = new ConcurrentLinkedQueue<>();
     //Child-existence mask of every requested section whose build result arrived (including empty
     //meshes). Used to drive the LOD2 -> LOD1 refinement tree on the render thread.
-    private final java.util.HashMap<Long, Byte> builtChildExistence = new java.util.HashMap<>();
+    private final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap builtChildExistence =
+            new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet[] storedByLevel = new it.unimi.dsi.fastutil.longs.LongOpenHashSet[WorldEngine.MAX_LOD_LAYER + 1];
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet[] requestedByLevel = new it.unimi.dsi.fastutil.longs.LongOpenHashSet[WorldEngine.MAX_LOD_LAYER + 1];
     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet lodExpanded = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
@@ -78,6 +93,19 @@ public final class TexturedNativeVoxyRenderer {
 
     private GpuBuffer indexBuffer;
     private int indexBufferQuads;
+    private GpuBuffer globalQuads;
+    private GpuBuffer globalSections;
+    private int globalQuadCapacity;
+    private int globalHeaderCapacity;
+    private int globalQuadNext;
+    private int globalHeaderNext;
+    private int geometryFrame;
+    private final java.util.TreeMap<Long, Integer> freeQuadRanges = new java.util.TreeMap<>();
+    private final java.util.ArrayDeque<Integer> freeHeaders = new java.util.ArrayDeque<>();
+    private final java.util.ArrayList<GeometryRelease> geometryReleases = new java.util.ArrayList<>();
+    private GpuBuffer modelDataBuffer;
+    private long uploadedModelDataVersion = Long.MIN_VALUE;
+    private final float[] uploadedCardinal = new float[6];
     private GpuTexture atlasTexture;
     private GpuTextureView atlasView;
     private GpuSampler atlasSampler;
@@ -104,6 +132,47 @@ public final class TexturedNativeVoxyRenderer {
     private int offscreenWidth;
     private int offscreenHeight;
     private boolean offscreenRenderedSinceComposite;
+    //GPU Hi-Z pyramid (max view-depth reduction). Foundation for GPU traversal/occlusion.
+    private RenderPassLayout hiZLayout;
+    private RenderPassLayout.Subpass hiZSubpass;
+    private CompiledRenderPipeline hiZPipeline;
+    private GpuSampler hiZSampler;
+    private final GpuTexture[] hiZTextures = new GpuTexture[HIZ_MAX_LEVELS + 1];
+    private final GpuTextureView[] hiZViews = new GpuTextureView[HIZ_MAX_LEVELS + 1];
+    private int hiZLevels;
+    private int hiZWidth, hiZHeight;
+    private boolean hiZLogged;
+    private boolean hiZDebugScheduled;
+    private VulkanComputeProbe computeProbe;
+    private boolean computeProbeDone;
+    private final float[] lastTraversalMvp = new float[16];
+    private float lastTraversalCamX, lastTraversalCamY, lastTraversalCamZ;
+    private float lastTraversalForwardX, lastTraversalForwardY, lastTraversalForwardZ;
+    private int lastTraversalViewportW, lastTraversalViewportH;
+    private float lastTraversalThresholdPx, lastTraversalMaskRadius, lastTraversalMaxDistance;
+    private int lastCpuSelectedCount;
+    private boolean lastTraversalValid;
+    private VulkanTraversalProbe traversalProbe;
+    private boolean traversalProbeDone;
+    private long[] traversalNodeKeys;
+    private long[] lastLoggedGpuKeys;
+    private boolean gpuIndirectLogged;
+    private VulkanGpuTraversal gpuTraversal;
+    private GpuTextureView gpuTraversalView;
+    private final java.util.ArrayList<VulkanGpuTraversal> retiredGpuTraversals = new java.util.ArrayList<>();
+    private boolean gpuIndirectReady;
+    private int gpuTraversalNodeCount;
+    private boolean recordGpuNodes;
+    private final int[] gpuNodeWordsScratch = new int[GPU_TRAVERSAL_MAX_NODES * 12];
+    private final int[] gpuNodeWordsReordered = new int[GPU_TRAVERSAL_MAX_NODES * 12];
+    private int gpuNodeCount;
+    private boolean gpuNodeOverflow;
+    private int gpuCpuSelectedCount;
+    private final int[] gpuSortPositions = new int[GPU_TRAVERSAL_MAX_NODES];
+    private final float[] gpuSortSelectionDistances = new float[GPU_TRAVERSAL_MAX_NODES];
+    private final int[] gpuSortNewOrder = new int[GPU_TRAVERSAL_MAX_NODES];
+    private final int[] gpuSortRemap = new int[GPU_TRAVERSAL_MAX_NODES];
+    private final boolean[] gpuSortUsed = new boolean[GPU_TRAVERSAL_MAX_NODES];
     private final ByteBuffer compositeConstants = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder());
     private FogParameters lastFogParameters = FogParameters.NONE;
     private boolean offscreenLogged;
@@ -115,6 +184,9 @@ public final class TexturedNativeVoxyRenderer {
 
     private final AtomicInteger queuedBuilt = new AtomicInteger();
     private long renderCalls;
+    private final boolean debugTiming = Boolean.getBoolean("voxy.nativeVulkan.debugTiming");
+    private long dbgNodeTableNs, dbgPrepareNs, dbgCpuSelectionNs, dbgHiZNs, dbgGpuDrawNs, dbgRenderNs;
+    private int dbgTimingFrames;
     private long decodedSections;
     private long decodedQuads;
     private long uploadedSections;
@@ -122,6 +194,7 @@ public final class TexturedNativeVoxyRenderer {
     private long decodedTranslucentQuads;
     private final int[] uploadedSectionsByLevel = new int[WorldEngine.MAX_LOD_LAYER + 1];
     private final long[] uploadedQuadsByLevel = new long[WorldEngine.MAX_LOD_LAYER + 1];
+    private final int[] selectedSectionsByLevel = new int[WorldEngine.MAX_LOD_LAYER + 1];
     //The world engine invokes onSectionDirty from ingestion/update threads. Queue dirty keys under
     //a lock and drain them on the render thread; also use the event stream to discover sections
     //created after the constructor's one-time storage snapshot.
@@ -164,8 +237,18 @@ public final class TexturedNativeVoxyRenderer {
         }
         this.indexBuffer = this.createIndexBuffer(INITIAL_INDEX_QUADS);
         this.indexBufferQuads = INITIAL_INDEX_QUADS;
+        this.globalQuadCapacity = GLOBAL_QUAD_CAPACITY;
+        this.globalHeaderCapacity = GLOBAL_HEADER_CAPACITY;
+        this.globalQuads = this.device.createBuffer(() -> "Voxy native global quad buffer",
+                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
+                (long) this.globalQuadCapacity * 8L);
+        this.globalSections = this.device.createBuffer(() -> "Voxy native global section headers",
+                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
+                (long) this.globalHeaderCapacity * 24L);
         this.offscreenLayout = createOffscreenLayout();
         this.offscreenSubpass = this.offscreenLayout.subpass(0);
+        this.hiZLayout = createHiZLayout();
+        this.hiZSubpass = this.hiZLayout.subpass(0);
         for (int lvl = 0; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
             this.storedByLevel[lvl] = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
             this.requestedByLevel[lvl] = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
@@ -303,6 +386,41 @@ public final class TexturedNativeVoxyRenderer {
                 OptionalDouble.of(NativeModelStorage.MIP_LEVELS - 1.0));
     }
 
+    private float[] currentCardinalValues() {
+        var c = this.cardinalLighting;
+        return new float[] { c.down(), c.up(), c.north(), c.south(), c.west(), c.east() };
+    }
+
+    private void uploadModelDataIfNeeded() {
+        if (this.closed || this.failed) return;
+        float[] cardinal = this.currentCardinalValues();
+        long version = this.modelStorage.getDataVersion();
+        if (this.modelDataBuffer != null && version == this.uploadedModelDataVersion) {
+            boolean same = true;
+            for (int i = 0; i < 6; i++) {
+                if (this.uploadedCardinal[i] != cardinal[i]) { same = false; break; }
+            }
+            if (same) return;
+        }
+        ByteBuffer buffer = MemoryUtil.memAlloc(MODEL_DATA_WORDS * Integer.BYTES).order(ByteOrder.nativeOrder());
+        GpuBuffer next = null;
+        try {
+            for (int i = 0; i < 6; i++) buffer.putFloat(cardinal[i]);
+            buffer.putFloat(0.0f).putFloat(0.0f);
+            for (int value : this.modelStorage.getModelData()) buffer.putInt(value);
+            for (int value : this.modelStorage.getColourData()) buffer.putInt(value);
+            buffer.flip();
+            next = this.device.createBuffer(() -> "Voxy native compact model data", GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, buffer);
+        } finally {
+            MemoryUtil.memFree(buffer);
+        }
+        GpuBuffer old = this.modelDataBuffer;
+        this.modelDataBuffer = next;
+        this.uploadedModelDataVersion = version;
+        System.arraycopy(cardinal, 0, this.uploadedCardinal, 0, 6);
+        if (old != null) old.close();
+    }
+
     private void uploadDirtyAtlasTiles() {
         var dirty = this.modelStorage.getDirtyModels();
         if (dirty.isEmpty()) return;
@@ -343,12 +461,20 @@ public final class TexturedNativeVoxyRenderer {
     public void tick() {
         if (this.closed || this.failed) return;
         try {
+            this.geometryFrame++;
+            this.processGeometryReleases();
             var level = net.minecraft.client.Minecraft.getInstance().level;
             if (level != null) this.cardinalLighting = level.cardinalLighting();
             this.modelService.tick(0);
             this.uploadDirtyAtlasTiles();
+            this.uploadModelDataIfNeeded();
             this.drainDirtySections();
             this.drainBuiltSections();
+            long hiZStart = this.debugTiming ? System.nanoTime() : 0L;
+            this.recordHiZ();
+            if (this.debugTiming) this.dbgHiZNs += System.nanoTime() - hiZStart;
+            this.runDebugComputeProbe();
+            this.runDebugGpuTraversal();
         } catch (Throwable t) {
             this.failed = true;
             Logger.error("Voxy native Vulkan pre-frame tick failed", t);
@@ -386,47 +512,181 @@ public final class TexturedNativeVoxyRenderer {
     private void processBuiltSection(BuiltSection built) {
         long key = built.position;
         this.builtChildExistence.put(key, built.childExistence);
-        NativeQuadDecoder.Decoded decoded = NativeQuadDecoder.decode(built, this.modelStorage, this.cardinalLighting);
+        NativeQuadDecoder.Decoded decoded = NativeQuadDecoder.decode(built, this.modelStorage);
         if (decoded.isEmpty()) {
             NativeSectionMesh old = this.meshes.remove(key);
-            if (old != null) old.close();
+            if (old != null) this.scheduleGeometryRelease(old);
             this.decodedSections++;
             return;
         }
-        GpuBuffer opaqueBuffer = null;
-        GpuBuffer translucentBuffer = null;
-        try {
-            if (decoded.opaqueQuads() > 0) {
-                opaqueBuffer = this.createVertexBuffer("Voxy native opaque " + WorldEngine.pprintPos(key), decoded.opaqueVertices());
-            }
-            if (decoded.translucentQuads() > 0) {
-                translucentBuffer = this.createVertexBuffer("Voxy native translucent " + WorldEngine.pprintPos(key), decoded.translucentVertices());
-            }
-        } catch (Throwable t) {
-            if (opaqueBuffer != null) opaqueBuffer.close();
-            if (translucentBuffer != null) translucentBuffer.close();
-            throw t;
+        this.ensureIndexCapacity(Math.min(MAX_INDEX_QUADS,
+                Math.max(decoded.opaqueQuadCount(), decoded.translucentQuadCount())));
+        GlobalGeometryAllocation opaque = null;
+        GlobalGeometryAllocation translucent = null;
+        if (decoded.opaqueQuadCount() > 0) {
+            opaque = this.uploadGlobalMesh(key, decoded.opaqueQuads());
         }
-        NativeSectionMesh old = this.meshes.put(key, new NativeSectionMesh(key, opaqueBuffer, decoded.opaqueQuads(), translucentBuffer, decoded.translucentQuads()));
-        if (old != null) old.close();
+        if (decoded.translucentQuadCount() > 0) {
+            translucent = this.uploadGlobalMesh(key, decoded.translucentQuads());
+        }
+        NativeSectionMesh old = this.meshes.put(key, new NativeSectionMesh(key, opaque, decoded.opaqueQuadCount(),
+                translucent, decoded.translucentQuadCount()));
+        if (old != null) this.scheduleGeometryRelease(old);
         this.decodedSections++;
         this.uploadedSections++;
-        this.decodedQuads += decoded.opaqueQuads() + decoded.translucentQuads();
-        this.decodedOpaqueQuads += decoded.opaqueQuads();
-        this.decodedTranslucentQuads += decoded.translucentQuads();
+        this.decodedQuads += decoded.opaqueQuadCount() + decoded.translucentQuadCount();
+        this.decodedOpaqueQuads += decoded.opaqueQuadCount();
+        this.decodedTranslucentQuads += decoded.translucentQuadCount();
         int lvl = WorldEngine.getLevel(key);
         this.uploadedSectionsByLevel[lvl]++;
-        this.uploadedQuadsByLevel[lvl] += decoded.opaqueQuads() + decoded.translucentQuads();
+        this.uploadedQuadsByLevel[lvl] += decoded.opaqueQuadCount() + decoded.translucentQuadCount();
     }
 
-    private GpuBuffer createVertexBuffer(String name, byte[] bytes) {
-        ByteBuffer nativeVertices = MemoryUtil.memAlloc(bytes.length);
-        try {
-            nativeVertices.put(bytes).flip();
-            return this.device.createBuffer(() -> name, GpuBuffer.USAGE_VERTEX, nativeVertices);
-        } finally {
-            MemoryUtil.memFree(nativeVertices);
+    private record GlobalGeometryAllocation(int headerIndex, int quadOffset) {}
+
+    private static final class GeometryRelease {
+        final int releaseFrame;
+        final int headerA, offsetA, countA;
+        final int headerB, offsetB, countB;
+
+        GeometryRelease(int releaseFrame, int headerA, int offsetA, int countA,
+                        int headerB, int offsetB, int countB) {
+            this.releaseFrame = releaseFrame;
+            this.headerA = headerA;
+            this.offsetA = offsetA;
+            this.countA = countA;
+            this.headerB = headerB;
+            this.offsetB = offsetB;
+            this.countB = countB;
         }
+    }
+
+    private int allocateHeaderIndex() {
+        if (!this.freeHeaders.isEmpty()) return this.freeHeaders.poll();
+        if (this.globalHeaderNext >= this.globalHeaderCapacity) {
+            this.growGlobalSections(this.globalHeaderNext + 1);
+        }
+        return this.globalHeaderNext++;
+    }
+
+    private int allocateQuadRange(int quads) {
+        for (var entry : this.freeQuadRanges.entrySet()) {
+            int length = entry.getValue();
+            if (length >= quads) {
+                long start = entry.getKey();
+                this.freeQuadRanges.remove(start);
+                if (length > quads) this.freeQuadRanges.put(start + quads, length - quads);
+                return (int) start;
+            }
+        }
+        if ((long) this.globalQuadNext + quads <= this.globalQuadCapacity) {
+            int offset = this.globalQuadNext;
+            this.globalQuadNext += quads;
+            return offset;
+        }
+        this.growGlobalQuads(Math.max(this.globalQuadCapacity * 2, this.globalQuadNext + quads));
+        int offset = this.globalQuadNext;
+        this.globalQuadNext += quads;
+        return offset;
+    }
+
+    private void releaseQuadRange(int offset, int count) {
+        if (offset < 0 || count <= 0) return;
+        long start = offset;
+        long length = count;
+        var floor = this.freeQuadRanges.floorEntry(start);
+        if (floor != null && floor.getKey() + floor.getValue() == start) {
+            start = floor.getKey();
+            length += floor.getValue();
+            this.freeQuadRanges.remove(floor.getKey());
+        }
+        var ceil = this.freeQuadRanges.ceilingEntry(start + length);
+        if (ceil != null && start + length == ceil.getKey()) {
+            length += ceil.getValue();
+            this.freeQuadRanges.remove(ceil.getKey());
+        }
+        this.freeQuadRanges.put(start, (int) length);
+    }
+
+    private void growGlobalQuads(int minCapacity) {
+        int newCapacity = Math.max(minCapacity, Math.max(1, this.globalQuadCapacity) * 2);
+        if (newCapacity <= this.globalQuadCapacity) newCapacity = this.globalQuadCapacity + 1;
+        GpuBuffer old = this.globalQuads;
+        GpuBuffer next = this.device.createBuffer(() -> "Voxy native global quad buffer grown",
+                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
+                (long) newCapacity * 8L);
+        long copyBytes = (long) this.globalQuadCapacity * 8L;
+        this.device.createCommandEncoder().copyToBuffer(next.slice(0, copyBytes), old.slice(0, copyBytes));
+        this.globalQuads = next;
+        this.globalQuadCapacity = newCapacity;
+        old.close();
+        Logger.info("Voxy native global quad buffer grown to " + newCapacity + " quads");
+    }
+
+    private void growGlobalSections(int minCapacity) {
+        int newCapacity = Math.max(minCapacity, Math.max(1, this.globalHeaderCapacity) * 2);
+        if (newCapacity <= this.globalHeaderCapacity) newCapacity = this.globalHeaderCapacity + 1;
+        GpuBuffer old = this.globalSections;
+        GpuBuffer next = this.device.createBuffer(() -> "Voxy native global section headers grown",
+                GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_COPY_DST | GpuBuffer.USAGE_COPY_SRC,
+                (long) newCapacity * 24L);
+        long copyBytes = (long) this.globalHeaderCapacity * 24L;
+        this.device.createCommandEncoder().copyToBuffer(next.slice(0, copyBytes), old.slice(0, copyBytes));
+        this.globalSections = next;
+        this.globalHeaderCapacity = newCapacity;
+        old.close();
+        Logger.info("Voxy native global section header table grown to " + newCapacity + " headers");
+    }
+
+    private void scheduleGeometryRelease(NativeSectionMesh mesh) {
+        if (mesh == null) return;
+        int releaseFrame = this.geometryFrame + 4;
+        if (mesh.opaqueHeader >= 0 || mesh.translucentHeader >= 0) {
+            this.geometryReleases.add(new GeometryRelease(releaseFrame,
+                    mesh.opaqueHeader, mesh.opaqueOffset, mesh.opaqueQuads,
+                    mesh.translucentHeader, mesh.translucentOffset, mesh.translucentQuads));
+        }
+    }
+
+    private void processGeometryReleases() {
+        if (this.geometryReleases.isEmpty()) return;
+        var iterator = this.geometryReleases.iterator();
+        while (iterator.hasNext()) {
+            GeometryRelease release = iterator.next();
+            if (release.releaseFrame > this.geometryFrame) continue;
+            iterator.remove();
+            if (release.headerA >= 0) this.freeHeaders.add(release.headerA);
+            this.releaseQuadRange(release.offsetA, release.countA);
+            if (release.headerB >= 0) this.freeHeaders.add(release.headerB);
+            this.releaseQuadRange(release.offsetB, release.countB);
+        }
+    }
+
+    private GlobalGeometryAllocation uploadGlobalMesh(long key, byte[] rawQuads) {
+        int quads = rawQuads.length / 8;
+        if (quads <= 0) return null;
+        int headerIndex = this.allocateHeaderIndex();
+        int quadOffset = this.allocateQuadRange(quads);
+        int lvl = WorldEngine.getLevel(key);
+        float originX = (float) (WorldEngine.getX(key) << (5 + lvl));
+        float originY = (float) (WorldEngine.getY(key) << (5 + lvl));
+        float originZ = (float) (WorldEngine.getZ(key) << (5 + lvl));
+        //Header layout: texel0 = origin XY, texel1 = origin Z + lod, texel2 = quad offset + count.
+        ByteBuffer header = MemoryUtil.memAlloc(24).order(ByteOrder.nativeOrder());
+        ByteBuffer quadsData = MemoryUtil.memAlloc(rawQuads.length).order(ByteOrder.nativeOrder());
+        try {
+            header.putFloat(originX).putFloat(originY)
+                    .putFloat(originZ).putFloat((float) lvl)
+                    .putInt(quadOffset).putInt(quads).flip();
+            quadsData.put(rawQuads).flip();
+            var encoder = this.device.createCommandEncoder();
+            encoder.writeToBuffer(this.globalSections.slice((long) headerIndex * 24L, 24L), header);
+            encoder.writeToBuffer(this.globalQuads.slice((long) quadOffset * 8L, rawQuads.length), quadsData);
+        } finally {
+            MemoryUtil.memFree(header);
+            MemoryUtil.memFree(quadsData);
+        }
+        return new GlobalGeometryAllocation(headerIndex, quadOffset);
     }
 
     private SpvModule createSpirvModule(String name, byte[] spv, ShaderType type) throws Exception {
@@ -444,11 +704,12 @@ public final class TexturedNativeVoxyRenderer {
         if (translucent && filler) throw new IllegalArgumentException("Filler pipeline must be opaque");
         String vertexSource = """
                 #version 450
-                layout(location = 0) in vec3 inPos;
-                layout(location = 1) in vec2 inUV;
-                layout(location = 2) in vec4 inColor;
-                layout(location = 3) in vec4 inTint;
-                layout(location = 4) in uint inFlags;
+                //Vertex pulling: one 8-byte Voxy quad per texel (RG32_UINT) and a shared
+                //6-index-per-quad buffer. The shader reconstructs all four corners, UVs,
+                //model tint, light and LOD flags; no per-vertex buffer is used.
+                layout(set = 0, binding = 2) uniform usamplerBuffer voxyQuads;
+                layout(set = 0, binding = 3) uniform usamplerBuffer voxyModelData;
+                layout(set = 0, binding = 4) uniform usamplerBuffer voxySections;
                 layout(location = 0) out vec2 vUV;
                 layout(location = 1) flat out vec4 vColor;
                 layout(location = 2) flat out vec4 vTint;
@@ -457,6 +718,8 @@ public final class TexturedNativeVoxyRenderer {
                 layout(location = 5) out float vWorldY;
                 layout(location = 6) out float vViewDepth;
                 layout(location = 7) out vec3 vRelPos;
+                layout(location = 8) flat out vec2 vAtlasTile;
+                layout(location = 9) flat out vec4 vFaceUV;
                 layout(push_constant) uniform VoxyConstants {
                     mat4 mvp;
                     vec4 camPos;      // xyz = camera position, w = camera forward x
@@ -464,8 +727,103 @@ public final class TexturedNativeVoxyRenderer {
                     vec4 fogRange;    // x = fog invDelta, y = fog startDelta, z = max fog amount, w = camera forward z
                     vec4 depthParams; // x = base projection M22, y = base projection M32, z = radial vanilla mask radius, w = packed fade start/end
                 } pc;
+
+                //Keep these layout constants in sync with NativeModelStorage.
+                const uint MODEL_HEADER_WORDS = 8u;
+                const uint MODEL_WORDS = 16u;
+                const uint MODEL_COUNT = 8192u;
+                const uint COLOUR_COUNT = 65536u;
+                const uint COLOUR_BASE = MODEL_HEADER_WORDS + MODEL_COUNT * MODEL_WORDS;
+
+                vec3 swizzleData(uint axis, vec3 data) {
+                    //Matches NativeQuadDecoder's old CPU swizzle helpers.
+                    if (axis == 0u) return vec3(data.x, data.z, data.y);
+                    if (axis == 1u) return vec3(data.x, data.y, data.z);
+                    return vec3(data.z, data.x, data.y);
+                }
+
+                uint modelWord(uint modelId, uint word) {
+                    return texelFetch(voxyModelData, int(MODEL_HEADER_WORDS + modelId * MODEL_WORDS + word)).x;
+                }
+
+                float cardinalValue(uint face) {
+                    return uintBitsToFloat(texelFetch(voxyModelData, int(face)).x);
+                }
+
                 void main() {
-                    vec3 rel = inPos - pc.camPos.xyz;
+                    int vertexIndex = gl_VertexIndex;
+                    //Each draw passes its section header index as firstInstance; all draws share
+                    //one global quad buffer so the same geometry can later be fed by GPU indirect
+                    //commands without rebinding a vertex/texel buffer per section.
+                    int headerBase = int(uint(gl_InstanceIndex) * 3u);
+                    uvec4 header0 = texelFetch(voxySections, headerBase);
+                    uvec4 header1 = texelFetch(voxySections, headerBase + 1);
+                    uint quadBase = texelFetch(voxySections, headerBase + 2).x;
+                    vec3 sectionOrigin = vec3(uintBitsToFloat(header0.x), uintBitsToFloat(header0.y), uintBitsToFloat(header1.x));
+                    uint lodLevel = uint(uintBitsToFloat(header1.y) + 0.5);
+                    float lodScale = float(1u << lodLevel);
+
+                    uvec2 quad = texelFetch(voxyQuads, int(quadBase + (uint(vertexIndex) >> 2))).xy;
+                    uint cornerId = uint(vertexIndex) & 3u;
+                    vec2 cornerMask = vec2(float((cornerId >> 1u) & 1u), float(cornerId & 1u));
+
+                    uint face = quad.x & 7u;
+                    uint sizeU = ((quad.x >> 3) & 15u) + 1u;
+                    uint sizeV = ((quad.x >> 7) & 15u) + 1u;
+                    vec3 localPos = vec3(float((quad.x >> 21) & 31u), float((quad.x >> 16) & 31u), float((quad.x >> 11) & 31u));
+                    uint modelId = (quad.x >> 26) | ((quad.y & 0x3FFu) << 6);
+                    uint biomeId = (quad.y >> 14) & 0x1FFu;
+                    uint lightId = (quad.y >> 23) & 0xFFu;
+
+                    uint faceData = modelWord(modelId, face);
+                    uint flagsA = modelWord(modelId, 6u);
+                    uint tintColour = modelWord(modelId, 7u);
+                    uint tintState = (faceData >> 24) & 3u;
+                    if ((flagsA & 2u) != 0u) {
+                        int colourIndex = int(tintColour) + int(biomeId);
+                        tintColour = (colourIndex >= 0 && colourIndex < int(COLOUR_COUNT))
+                                ? texelFetch(voxyModelData, int(COLOUR_BASE) + colourIndex).x
+                                : 0xFFFFFFFFu;
+                    }
+                    bool tinted = tintState != 0u && tintColour != 0xFFFFFFFFu;
+                    uint tintMode = tinted ? tintState : 0u;
+                    vec3 tint = vec3(1.0);
+                    if (tinted) {
+                        tint = vec3(float((tintColour >> 16) & 255u), float((tintColour >> 8) & 255u), float(tintColour & 255u)) / 255.0;
+                    }
+
+                    float offU = float(faceData & 15u) / 16.0 - 0.00005;
+                    float endU = (float((faceData >> 4) & 15u) / 16.0 + 0.0625) - offU;
+                    float offV = float((faceData >> 8) & 15u) / 16.0 - 0.00005;
+                    float endV = (float((faceData >> 12) & 15u) / 16.0 + 0.0625) - offV;
+                    uint enc = (faceData >> 16) & 63u;
+                    if (enc == 63u) enc = 64u;
+                    float depthOffset = float(enc) / 64.0;
+                    uint axis = face >> 1;
+                    float depth = (face & 1u) == 0u ? depthOffset : 1.0 - depthOffset;
+
+                    bool isTranslucent = (flagsA & 4u) != 0u;
+                    bool isShaded = (flagsA & 8u) != 0u;
+                    float directional = isShaded ? cardinalValue(face) : cardinalValue(1u);
+                    uint directionalByte = uint(clamp(directional * 255.0 + 0.5, 0.0, 255.0));
+                    uint alphaDiscard = (faceData >> 22) & 1u;
+                    vFlags = alphaDiscard | (tintMode << 1) | (face << 3) | ((lodLevel & 7u) << 6)
+                            | ((isShaded && !isTranslucent) ? (1u << 19) : 0u);
+                    vColor = vec4(float(lightId) / 255.0, float(directionalByte) / 255.0, 0.0, 1.0);
+                    vTint = vec4(tint, 1.0);
+
+                    vec2 quadExtent = vec2(endU + float(sizeU - 1u), endV + float(sizeV - 1u));
+                    vec3 basePoint = localPos + swizzleData(axis, vec3(offU, offV, depth));
+                    vec3 localPoint = basePoint + swizzleData(axis, vec3(quadExtent * cornerMask, 0.0));
+                    vec3 worldPos = sectionOrigin + localPoint * lodScale;
+
+                    vUV = cornerMask * vec2(float(sizeU), float(sizeV));
+                    uint faceTileX = (modelId & 31u) * 48u + (face >> 1u) * 16u;
+                    uint faceTileY = (modelId >> 5u) * 32u + (face & 1u) * 16u;
+                    vAtlasTile = vec2(float(faceTileX) / 1536.0, float(faceTileY) / 8192.0);
+                    vFaceUV = vec4(offU, offV, endU, endV);
+
+                    vec3 rel = worldPos - pc.camPos.xyz;
                     gl_Position = pc.mvp * vec4(rel, 1.0);
                     vec3 forward = vec3(pc.camPos.w, pc.fogColor.a, pc.fogRange.w);
                     vViewDepth = dot(forward, rel);
@@ -475,11 +833,7 @@ public final class TexturedNativeVoxyRenderer {
                     //into fogRange, so no extra push-constant slot is needed.
                     float fog = clamp(fma(dist, pc.fogRange.x, pc.fogRange.y), 0.0, pc.fogRange.z);
                     vFog = fog;
-                    vUV = inUV;
-                    vColor = inColor;
-                    vTint = inTint;
-                    vFlags = inFlags;
-                    vWorldY = inPos.y;
+                    vWorldY = worldPos.y;
                     vRelPos = rel;
                 }
                 """;
@@ -495,6 +849,8 @@ public final class TexturedNativeVoxyRenderer {
                 layout(location = 5) in float vWorldY;
                 layout(location = 6) in float vViewDepth;
                 layout(location = 7) in vec3 vRelPos;
+                layout(location = 8) flat in vec2 vAtlasTile;
+                layout(location = 9) flat in vec4 vFaceUV;
                 layout(location = 0) out vec4 outColor;
                 #ifdef OFFSCREEN_DEPTH
                 layout(location = 1) out float outLinearDepth;
@@ -611,24 +967,18 @@ public final class TexturedNativeVoxyRenderer {
                     outColor = vec4(fillerCol, 1.0);
                     return;
                 #endif
-                    //Greedy-merged quads carry block-unit UVs plus a face-tile index instead of a
-                    //per-cell atlas UV. Reconstruct the atlas coordinates and compute the mip
-                    //derivatives from the continuous block-unit UV so tile boundaries do not
-                    //produce huge derivative seams.
-                    bool greedyTiled = (vFlags & (1u << 18)) != 0u;
-                    vec2 atlasUV = vUV;
-                    vec2 atlasDx = dFdx(vUV);
-                    vec2 atlasDy = dFdy(vUV);
-                    if (greedyTiled) {
-                        vec2 atlasSize = vec2(textureSize(blockAtlas, 0));
-                        uint tileX = uint(round(vColor.b * 255.0)) & 0x7Fu;
-                        uint tileY = (vFlags >> 9) & 0x1FFu;
-                        vec2 tileNorm = vec2(16.0) / atlasSize;
-                        atlasUV = (vec2(float(tileX), float(tileY)) * 16.0) / atlasSize
-                                + fract(vUV) * tileNorm;
-                        atlasDx = dFdx(vUV) * tileNorm;
-                        atlasDy = dFdy(vUV) * tileNorm;
-                    }
+                    //All Voxy quads are compact 8-byte records now. vUV is the continuous
+                    //block-unit UV (0..sizeU, 0..sizeV), vFaceUV is the model face sub-rect
+                    //(offU, offV, endU, endV), and vAtlasTile is the face-tile origin. Rebuild
+                    //the per-cell atlas UV here; this handles both full-face merged quads and
+                    //partial-face models without expanding them on the CPU. Derivatives come
+                    //from continuous vUV so tile boundaries do not create mip seams.
+                    vec2 atlasSize = vec2(textureSize(blockAtlas, 0));
+                    vec2 cellUV = fract(vUV);
+                    vec2 faceUv = vFaceUV.xy + cellUV * vFaceUV.zw;
+                    vec2 atlasUV = vAtlasTile + faceUv * (16.0 / atlasSize);
+                    vec2 atlasDx = dFdx(vUV) * vFaceUV.zw * (16.0 / atlasSize);
+                    vec2 atlasDy = dFdy(vUV) * vFaceUV.zw * (16.0 / atlasSize);
                     vec4 tex = textureGrad(blockAtlas, atlasUV, atlasDx, atlasDy);
                 #ifdef DEBUG_UV
                     outColor = vec4(fract(vUV.x * 32.0), fract(vUV.y * 256.0), 0.0, 1.0);
@@ -738,17 +1088,14 @@ public final class TexturedNativeVoxyRenderer {
                     (offscreen ? "Voxy offscreen " : "Voxy textured native ") +
                             (filler ? "LOD overlap filler" : (translucent ? "translucent" : "opaque")),
                     List.of(vertexModule, fragmentModule),
-                    List.of(new CompiledRenderPipeline.CreateInfo.VertexBuffer(0, VERTEX_STRIDE, 0)),
-                    List.of(
-                            new CompiledRenderPipeline.CreateInfo.AttribBinding(0, 0, 0, GpuFormat.RGB32_FLOAT),
-                            new CompiledRenderPipeline.CreateInfo.AttribBinding(0, 1, 12, GpuFormat.RG32_FLOAT),
-                            new CompiledRenderPipeline.CreateInfo.AttribBinding(0, 2, 20, GpuFormat.RGBA8_UNORM),
-                            new CompiledRenderPipeline.CreateInfo.AttribBinding(0, 3, 24, GpuFormat.RGBA8_UNORM),
-                            new CompiledRenderPipeline.CreateInfo.AttribBinding(0, 4, 28, GpuFormat.R32_UINT)
-                    ),
+                    List.of(),
+                    List.of(),
                     List.of(
                             new CompiledRenderPipeline.CreateInfo.Uniform("blockAtlas", 0, 0, UniformType.COMBINED_IMAGE_SAMPLER, null),
-                            new CompiledRenderPipeline.CreateInfo.Uniform("lightmap", 0, 1, UniformType.COMBINED_IMAGE_SAMPLER, null)
+                            new CompiledRenderPipeline.CreateInfo.Uniform("lightmap", 0, 1, UniformType.COMBINED_IMAGE_SAMPLER, null),
+                            new CompiledRenderPipeline.CreateInfo.Uniform("voxyQuads", 0, 2, UniformType.TEXEL_BUFFER, GpuFormat.RG32_UINT),
+                            new CompiledRenderPipeline.CreateInfo.Uniform("voxyModelData", 0, 3, UniformType.TEXEL_BUFFER, GpuFormat.R32_UINT),
+                            new CompiledRenderPipeline.CreateInfo.Uniform("voxySections", 0, 4, UniformType.TEXEL_BUFFER, GpuFormat.RG32_UINT)
                     ),
                     PIPELINE_PUSH_CONSTANTS,
                     //Voxy GL's translucent pass writes depth; when the LOD0 occluder pass is enabled
@@ -956,6 +1303,7 @@ public final class TexturedNativeVoxyRenderer {
                                 float forwardX, float forwardY, float forwardZ, int width, int height,
                                 float projectionM11) {
         if (this.closed || this.failed || !offscreenEnabled()) return;
+        long renderTimingStart = this.debugTiming ? System.nanoTime() : 0L;
         try {
             if (!this.offscreenLogged) {
                 this.offscreenLogged = true;
@@ -964,6 +1312,16 @@ public final class TexturedNativeVoxyRenderer {
             this.ensureOffscreenTarget(width, height);
             this.ensureOffscreenPipelines();
             if (this.opaqueOffscreenPipeline == null || this.translucentOffscreenPipeline == null) return;
+            this.gpuIndirectReady = false;
+            if (gpuIndirectEnabled()) {
+                try {
+                    this.prepareGpuTraversal(mvp, cameraX, cameraY, cameraZ,
+                            forwardX, forwardY, forwardZ, width, height, projectionM11);
+                } catch (Throwable t) {
+                    this.gpuIndirectReady = false;
+                    Logger.error("Voxy GPU traversal prepare failed; falling back to CPU draw", t);
+                }
+            }
             var builder = RenderPassDescriptor.builder(this.offscreenLayout);
             builder.withAttachment(this.offscreenColorView, new org.joml.Vector4f(0.0f, 0.0f, 0.0f, 0.0f));
             builder.withAttachment(this.offscreenLinearDepthView, new org.joml.Vector4f(0.0f, 0.0f, 0.0f, 0.0f));
@@ -976,6 +1334,10 @@ public final class TexturedNativeVoxyRenderer {
         } catch (Throwable t) {
             this.failed = true;
             Logger.error("Voxy native offscreen render failed", t);
+        }
+        if (this.debugTiming) {
+            this.dbgRenderNs += System.nanoTime() - renderTimingStart;
+            this.debugLogTiming();
         }
     }
 
@@ -1077,6 +1439,571 @@ public final class TexturedNativeVoxyRenderer {
         //far plane. It has been validated against GL at near, zoomed and >2048 isolated views;
         //pass -Dvoxy.nativeVulkan.offscreen=false to force the old shared-pass fallback.
         return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.offscreen", "true"));
+    }
+
+    private static RenderPassLayout createHiZLayout() {
+        var builder = RenderPassLayout.builder("Voxy native Hi-Z");
+        var color = builder.withAttachment(GpuFormat.R32_FLOAT);
+        var subpass = builder.withSubpass("main");
+        subpass.withColorAttachment(color);
+        return builder.build();
+    }
+
+    private static boolean gpuHiZEnabled() {
+        return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.gpuHiZ", "false")) || gpuIndirectEnabled();
+    }
+
+    private static boolean gpuIndirectEnabled() {
+        return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.gpuIndirect", "true"));
+    }
+
+    /** Debug/benchmark helper: number of offscreen geometry frames submitted so far. */
+    public long getDebugRenderCalls() {
+        return this.renderCalls;
+    }
+
+    private static long timingAvgUs(long ns, int frames) {
+        return frames <= 0 ? 0L : ns / ((long) frames * 1000L);
+    }
+
+    private void debugLogTiming() {
+        this.dbgTimingFrames++;
+        if ((this.dbgTimingFrames % 600) != 0) return;
+        int frames = 600;
+        Logger.info("Voxy timing avg us/frame over " + frames + ": nodeTable="
+                + timingAvgUs(this.dbgNodeTableNs, frames)
+                + ", prepare=" + timingAvgUs(this.dbgPrepareNs, frames)
+                + ", cpuSelection=" + timingAvgUs(this.dbgCpuSelectionNs, frames)
+                + ", hiZ=" + timingAvgUs(this.dbgHiZNs, frames)
+                + ", gpuDraw=" + timingAvgUs(this.dbgGpuDrawNs, frames)
+                + ", renderTotal=" + timingAvgUs(this.dbgRenderNs, frames));
+        this.dbgNodeTableNs = 0L;
+        this.dbgPrepareNs = 0L;
+        this.dbgCpuSelectionNs = 0L;
+        this.dbgHiZNs = 0L;
+        this.dbgGpuDrawNs = 0L;
+        this.dbgRenderNs = 0L;
+    }
+
+    private static boolean debugGpuTraversalEnabled() {
+        return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.debugGpuTraversal", "false"));
+    }
+
+    private static boolean debugUseGpuTraversalEnabled() {
+        return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.debugUseGpuTraversal", "false"));
+    }
+
+    private static boolean debugUseGpuIndirectEnabled() {
+        return Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.debugUseGpuIndirect", "false"));
+    }
+
+    private void closeHiZ() {
+        for (int i = 1; i <= HIZ_MAX_LEVELS; i++) {
+            if (this.hiZViews[i] != null) { try { this.hiZViews[i].close(); } catch (Throwable ignored) {} this.hiZViews[i] = null; }
+            if (this.hiZTextures[i] != null) { try { this.hiZTextures[i].close(); } catch (Throwable ignored) {} this.hiZTextures[i] = null; }
+        }
+        this.hiZLevels = 0;
+        this.hiZWidth = 0;
+        this.hiZHeight = 0;
+        this.hiZDebugScheduled = false;
+    }
+
+    private void ensureHiZ(int width, int height) {
+        if (this.hiZTextures[1] != null && this.hiZWidth == width && this.hiZHeight == height) return;
+        this.closeHiZ();
+        this.hiZWidth = width;
+        this.hiZHeight = height;
+        int w = width, h = height;
+        int level = 1;
+        while (level <= HIZ_MAX_LEVELS) {
+            w = Math.max(1, w >> 1);
+            h = Math.max(1, h >> 1);
+            int l = level;
+            GpuTexture texture = this.device.createTexture(() -> "Voxy native Hi-Z L" + l,
+                    GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_TEXTURE_BINDING | GpuTexture.USAGE_COPY_SRC,
+                    GpuFormat.R32_FLOAT, w, h, 1, 1);
+            this.hiZTextures[level] = texture;
+            this.hiZViews[level] = this.device.createTextureView(texture);
+            this.hiZLevels = level;
+            if (w == 1 && h == 1) break;
+            level++;
+        }
+    }
+
+    private void ensureHiZPipeline() {
+        if (this.hiZPipeline != null) return;
+        try {
+            if (this.hiZSampler == null) {
+                this.hiZSampler = this.device.createSampler(AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+                        FilterMode.NEAREST, FilterMode.NEAREST, 1, OptionalDouble.empty());
+            }
+            String vertexSource = """
+                    #version 450
+                    void main() {
+                        vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2) * 2.0 - 1.0;
+                        gl_Position = vec4(p, 0.0, 1.0);
+                    }
+                    """;
+            String fragmentSource = """
+                    #version 450
+                    layout(set = 0, binding = 0) uniform sampler2D hizSource;
+                    layout(location = 0) out vec4 outColor;
+                    void main() {
+                        ivec2 dst = ivec2(gl_FragCoord.xy);
+                        ivec2 srcSize = textureSize(hizSource, 0);
+                        ivec2 base = dst * 2;
+                        ivec2 last = srcSize - ivec2(1);
+                        float d0 = texelFetch(hizSource, min(base, last), 0).r;
+                        float d1 = texelFetch(hizSource, min(base + ivec2(1, 0), last), 0).r;
+                        float d2 = texelFetch(hizSource, min(base + ivec2(0, 1), last), 0).r;
+                        float d3 = texelFetch(hizSource, min(base + ivec2(1, 1), last), 0).r;
+                        //0 means empty sky in the linear-depth target; treat it as far away
+                        //for occlusion so empty pixels cannot make a node look occluded.
+                        if (d0 <= 0.0) d0 = 1000000.0;
+                        if (d1 <= 0.0) d1 = 1000000.0;
+                        if (d2 <= 0.0) d2 = 1000000.0;
+                        if (d3 <= 0.0) d3 = 1000000.0;
+                        outColor = vec4(max(max(d0, d1), max(d2, d3)), 0.0, 0.0, 0.0);
+                    }
+                    """;
+            byte[] vertexSpv = compileGlsl("voxy_native_hiz.vert", vertexSource, Shaderc.shaderc_glsl_vertex_shader);
+            byte[] fragmentSpv = compileGlsl("voxy_native_hiz.frag", fragmentSource, Shaderc.shaderc_glsl_fragment_shader);
+            SpvModule vertexModule = null;
+            SpvModule fragmentModule = null;
+            try {
+                vertexModule = this.createSpirvModule("voxy_native_hiz.vert", vertexSpv, ShaderType.VERTEX);
+                fragmentModule = this.createSpirvModule("voxy_native_hiz.frag", fragmentSpv, ShaderType.FRAGMENT);
+                var createInfo = new CompiledRenderPipeline.CreateInfo(
+                        "Voxy native Hi-Z",
+                        List.of(vertexModule, fragmentModule),
+                        List.of(),
+                        List.of(),
+                        List.of(new CompiledRenderPipeline.CreateInfo.Uniform("hizSource", 0, 0,
+                                UniformType.COMBINED_IMAGE_SAMPLER, null)),
+                        0,
+                        new DepthStencilState(CompareOp.ALWAYS_PASS, false),
+                        PolygonMode.FILL,
+                        false,
+                        List.of(ColorTargetState.DEFAULT),
+                        PrimitiveTopology.TRIANGLES,
+                        this.hiZSubpass
+                );
+                this.hiZPipeline = this.device.compilePipeline(createInfo).finishCompile();
+                Logger.info("Voxy native Hi-Z pipeline compiled");
+            } finally {
+                if (vertexModule != null) vertexModule.close();
+                if (fragmentModule != null) fragmentModule.close();
+            }
+        } catch (Throwable t) {
+            this.failed = true;
+            Logger.error("Voxy native Hi-Z pipeline creation failed", t);
+        }
+    }
+
+    private void recordHiZ() {
+        if (!gpuHiZEnabled() || this.closed || this.failed) return;
+        if (this.offscreenWidth <= 0 || this.offscreenHeight <= 0 || this.offscreenLinearDepthView == null) return;
+        try {
+            this.ensureHiZ(this.offscreenWidth, this.offscreenHeight);
+            this.ensureHiZPipeline();
+            if (this.hiZPipeline == null) return;
+            if (!this.hiZLogged) {
+                this.hiZLogged = true;
+                Logger.info("Voxy native Hi-Z: " + this.hiZLevels + " levels from " + this.offscreenWidth + "x" + this.offscreenHeight);
+            }
+            var encoder = this.device.createCommandEncoder();
+            for (int level = 1; level <= this.hiZLevels; level++) {
+                GpuTextureView source = level == 1 ? this.offscreenLinearDepthView : this.hiZViews[level - 1];
+                var builder = RenderPassDescriptor.builder(this.hiZLayout);
+                builder.withAttachment(this.hiZViews[level], new org.joml.Vector4f(0.0f, 0.0f, 0.0f, 0.0f));
+                try (RenderPass pass = encoder.createRenderPass(builder.build())) {
+                    pass.setPipeline(this.hiZPipeline);
+                    pass.setUniform("hizSource", source, this.hiZSampler);
+                    pass.draw(3, 1, 0, 0);
+                }
+            }
+            if (Boolean.getBoolean("voxy.nativeVulkan.debugHiZ") && !this.hiZDebugScheduled && this.hiZLevels > 0
+                    && this.renderCalls > 600) {
+                int dbg = Math.min(4, this.hiZLevels);
+                int w = Math.max(1, this.hiZWidth >> dbg);
+                int h = Math.max(1, this.hiZHeight >> dbg);
+                long bytes = (long) w * h * Integer.BYTES;
+                GpuBuffer readback = this.device.createBuffer(() -> "Voxy native Hi-Z readback",
+                        GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST, bytes);
+                encoder.copyTextureToBuffer(this.hiZTextures[dbg], readback, 0L, 0);
+                this.hiZDebugScheduled = true;
+                int finalDbg = dbg;
+                com.mojang.blaze3d.systems.RenderSystem.queueFencedTask(() -> {
+                    try (var read = readback.map(true, false)) {
+                        ByteBuffer data = read.data().order(ByteOrder.nativeOrder());
+                        int count = data.remaining() >> 2;
+                        float min = Float.POSITIVE_INFINITY, max = Float.NEGATIVE_INFINITY;
+                        double sum = 0.0;
+                        for (int i = 0; i < count; i++) {
+                            float v = data.getFloat(i << 2);
+                            if (v < min) min = v;
+                            if (v > max) max = v;
+                            sum += v;
+                        }
+                        Logger.info("Voxy native Hi-Z debug L" + finalDbg + ": " + w + "x" + h
+                                + " min=" + min + " max=" + max + " mean=" + (count == 0 ? 0.0 : sum / count));
+                    } catch (Throwable t) {
+                        Logger.error("Voxy native Hi-Z readback failed", t);
+                    } finally {
+                        readback.close();
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            this.failed = true;
+            Logger.error("Voxy native Hi-Z recording failed", t);
+        }
+    }
+
+    private static com.mojang.renderpearl.backend.vulkan.VulkanDevice unwrapVulkanDevice(GpuDevice device) {
+        try {
+            java.lang.reflect.Field backendField = device.getClass().getDeclaredField("backend");
+            backendField.setAccessible(true);
+            Object backend = backendField.get(device);
+            if (backend instanceof com.mojang.renderpearl.backend.vulkan.VulkanDevice vulkan) return vulkan;
+            throw new IllegalStateException("Unexpected RenderPearl backend " + (backend == null ? "null" : backend.getClass().getName()));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Could not access RenderPearl Vulkan backend", e);
+        }
+    }
+
+    private void prepareGpuTraversal(Matrix4f mvp, double cameraX, double cameraY, double cameraZ,
+                                     float forwardX, float forwardY, float forwardZ,
+                                     int width, int height, float projectionM11) {
+        if (!screenSpaceLodEnabled()) return;
+        if (this.hiZLevels < 4 || this.hiZViews[4] == null || this.hiZSampler == null) return;
+        float maxDistance = 14312.0f;
+        try {
+            maxDistance = Math.max(2048.0f,
+                    (me.cortex.voxy.client.config.VoxyConfig.CONFIG.sectionRenderDistance * 32 + 4) * 1.7320508f * 16.0f);
+        } catch (Throwable ignored) {
+        }
+        maxDistance = Math.min(maxDistance, nativeRenderRadius());
+        float vanillaDistance = Math.max(64.0f,
+                net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0f - 4.0f);
+        float maskRadius = radialMaskEnabled() ? vanillaDistance : 0.0f;
+        float subDivisionSize = 64.0f;
+        try {
+            float configured = me.cortex.voxy.client.config.VoxyConfig.CONFIG.subDivisionSize;
+            if (configured > 0.0f && Float.isFinite(configured)) subDivisionSize = configured;
+        } catch (Throwable ignored) {
+        }
+        float thresholdPx = subDivisionSize * subDivisionSize;
+        float[] m = new float[16];
+        mvp.get(m);
+        System.arraycopy(m, 0, this.lastTraversalMvp, 0, 16);
+        this.lastTraversalCamX = (float) cameraX;
+        this.lastTraversalCamY = (float) cameraY;
+        this.lastTraversalCamZ = (float) cameraZ;
+        this.lastTraversalForwardX = forwardX;
+        this.lastTraversalForwardY = forwardY;
+        this.lastTraversalForwardZ = forwardZ;
+        this.lastTraversalViewportW = Math.max(1, width);
+        this.lastTraversalViewportH = Math.max(1, height);
+        this.lastTraversalThresholdPx = thresholdPx;
+        this.lastTraversalMaskRadius = maskRadius;
+        this.lastTraversalMaxDistance = maxDistance;
+        this.lastTraversalValid = true;
+
+        //The CPU selection traversal is the only traversal: while it runs it records the
+        //candidate nodes for the GPU hierarchy pass. This avoids a second full tree walk.
+        this.requestStoredSectionsNear(cameraX, cameraZ);
+        var selection = new it.unimi.dsi.fastutil.longs.LongArrayList();
+        var fillers = new it.unimi.dsi.fastutil.longs.LongArrayList();
+        var selectedNodeIndices = new it.unimi.dsi.fastutil.ints.IntArrayList();
+        this.gpuNodeCount = 0;
+        this.gpuNodeOverflow = false;
+        this.recordGpuNodes = true;
+        long selectionStart = this.debugTiming ? System.nanoTime() : 0L;
+        try {
+            this.selectSections((float) cameraX, (float) cameraY, (float) cameraZ, maxDistance,
+                    vanillaDistance * vanillaDistance, maskRadius, m, Math.max(1, width), Math.max(1, height),
+                    thresholdPx, true, selection, fillers, selectedNodeIndices);
+            this.maybeEvictDistantDetail((float) cameraX, (float) cameraZ, selection, fillers,
+                    true, projectionM11, Math.max(1, height), subDivisionSize);
+        } finally {
+            this.recordGpuNodes = false;
+        }
+        if (this.debugTiming) this.dbgCpuSelectionNs += System.nanoTime() - selectionStart;
+        this.rememberSelection(selection);
+        this.gpuCpuSelectedCount = selection.size();
+        this.lastCpuSelectedCount = selection.size();
+        //HUD counters are candidates from the CPU selection; the GPU hierarchy pass may cull
+        //some of them with Hi-Z, so these are an upper bound rather than exact GPU draw counts.
+        int candidateOpaque = 0, candidateTranslucent = 0;
+        long candidateQuadsOpaque = 0L, candidateQuadsTranslucent = 0L;
+        for (int i = 0; i < selection.size(); i++) {
+            NativeSectionMesh mesh = this.meshes.get(selection.getLong(i));
+            if (mesh == null) continue;
+            if (mesh.opaqueQuads > 0) {
+                candidateOpaque++;
+                candidateQuadsOpaque += mesh.opaqueQuads;
+            }
+            if (mesh.translucentQuads > 0) {
+                candidateTranslucent++;
+                candidateQuadsTranslucent += mesh.translucentQuads;
+            }
+        }
+        if (!this.gpuNodeOverflow && this.gpuNodeCount > 0) {
+            this.drawnOpaque = candidateOpaque;
+            this.drawnTranslucent = candidateTranslucent;
+            this.drawnQuadsOpaque = candidateQuadsOpaque;
+            this.drawnQuadsTranslucent = candidateQuadsTranslucent;
+            this.drawnFillers = 0L;
+            this.drawnQuadsFillers = 0L;
+        }
+        if (this.gpuNodeOverflow || this.gpuNodeCount <= 0) return;
+        int nodeCount = this.gpuNodeCount;
+        int[] uploadWords = this.reorderGpuNodeTable(selection, selectedNodeIndices,
+                (float) cameraX, (float) cameraY, (float) cameraZ)
+                ? this.gpuNodeWordsReordered : this.gpuNodeWordsScratch;
+
+        long prepareStart = this.debugTiming ? System.nanoTime() : 0L;
+        if (this.gpuTraversal == null || this.gpuTraversalView != this.hiZViews[4]) {
+            if (this.gpuTraversal != null) this.retiredGpuTraversals.add(this.gpuTraversal);
+            this.gpuTraversal = new VulkanGpuTraversal(unwrapVulkanDevice(this.device),
+                    this.hiZViews[4], this.hiZSampler, GPU_TRAVERSAL_MAX_NODES);
+            this.gpuTraversalView = this.hiZViews[4];
+        }
+        this.gpuTraversal.beginFrame();
+        this.gpuTraversal.uploadNodes(uploadWords, nodeCount);
+        this.gpuTraversal.dispatch(m, (float) cameraX, (float) cameraY, (float) cameraZ,
+                forwardX, forwardY, forwardZ, Math.max(1, width), Math.max(1, height),
+                Math.max(1, this.hiZWidth >> 4), Math.max(1, this.hiZHeight >> 4),
+                thresholdPx, maskRadius, maxDistance,
+                Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.gpuNoHiZ", "true")));
+        this.gpuTraversalNodeCount = nodeCount;
+        this.gpuIndirectReady = true;
+        if (this.debugTiming) this.dbgPrepareNs += System.nanoTime() - prepareStart;
+    }
+
+    private int recordGpuNode(long key, int level, int parent, int ce, boolean hasMesh,
+                              boolean wasExpanded, NativeSectionMesh mesh) {
+        if (this.gpuNodeCount >= GPU_TRAVERSAL_MAX_NODES) {
+            this.gpuNodeOverflow = true;
+            return -1;
+        }
+        int idx = this.gpuNodeCount++;
+        int base = idx * 12;
+        int[] words = this.gpuNodeWordsScratch;
+        words[base] = WorldEngine.getX(key);
+        words[base + 1] = WorldEngine.getY(key);
+        words[base + 2] = WorldEngine.getZ(key);
+        words[base + 3] = level;
+        words[base + 4] = ce & 0xFF;
+        words[base + 5] = parent;
+        words[base + 6] = (hasMesh ? 1 : 0) | (wasExpanded ? 2 : 0);
+        words[base + 7] = 0;
+        words[base + 8] = mesh == null ? -1 : mesh.opaqueHeader;
+        words[base + 9] = mesh == null ? 0 : mesh.opaqueQuads;
+        words[base + 10] = mesh == null ? -1 : mesh.translucentHeader;
+        words[base + 11] = mesh == null ? 0 : mesh.translucentQuads;
+        return idx;
+    }
+
+    /**
+     * Puts CPU-selected nodes first in far-to-near order so the GPU command slots for the
+     * translucent regions inherit the same ordering. Parent pointers are remapped; parent
+     * nodes are unselected and therefore move behind their selected descendants, which is fine
+     * because the compute shader accesses the node table by index rather than traversal order.
+     */
+    private boolean reorderGpuNodeTable(it.unimi.dsi.fastutil.longs.LongArrayList selection,
+                                        it.unimi.dsi.fastutil.ints.IntArrayList selectedNodeIndices,
+                                        float camX, float camY, float camZ) {
+        if (Boolean.getBoolean("voxy.nativeVulkan.disableTranslucentSort")) return false;
+        int selectedCount = selection.size();
+        if (selectedCount <= 0 || selectedNodeIndices.size() != selectedCount) return false;
+        int[] positions = this.gpuSortPositions;
+        float[] distances = this.gpuSortSelectionDistances;
+        int translucentSelected = 0;
+        for (int i = 0; i < selectedCount; i++) {
+            long key = selection.getLong(i);
+            NativeSectionMesh mesh = this.meshes.get(key);
+            if (mesh == null || mesh.translucentQuads <= 0) continue;
+            positions[translucentSelected] = i;
+            distances[i] = this.sectionNearestDistanceSq(key, camX, camY, camZ);
+            translucentSelected++;
+        }
+        if (translucentSelected <= 1) return false;
+        it.unimi.dsi.fastutil.ints.IntArrays.quickSort(positions, 0, translucentSelected,
+                (a, b) -> Float.compare(distances[b], distances[a]));
+
+        int nodeCount = this.gpuNodeCount;
+        int[] newOrder = this.gpuSortNewOrder;
+        int[] remap = this.gpuSortRemap;
+        boolean[] used = this.gpuSortUsed;
+        java.util.Arrays.fill(used, 0, nodeCount, false);
+        int out = 0;
+        for (int i = 0; i < translucentSelected; i++) {
+            int old = selectedNodeIndices.getInt(positions[i]);
+            if (old < 0 || old >= nodeCount || used[old]) continue;
+            used[old] = true;
+            newOrder[out++] = old;
+        }
+        for (int old = 0; old < nodeCount; old++) {
+            if (!used[old]) newOrder[out++] = old;
+        }
+        for (int i = 0; i < nodeCount; i++) remap[newOrder[i]] = i;
+        int[] src = this.gpuNodeWordsScratch;
+        int[] dst = this.gpuNodeWordsReordered;
+        for (int i = 0; i < nodeCount; i++) {
+            int old = newOrder[i];
+            int oldBase = old * 12;
+            int newBase = i * 12;
+            System.arraycopy(src, oldBase, dst, newBase, 12);
+            int oldParent = src[oldBase + 5];
+            dst[newBase + 5] = oldParent < 0 ? -1 : remap[oldParent];
+        }
+        return true;
+    }
+
+    private int[] buildTraversalNodeTable(boolean needKeys) {
+        final int maxNodes = GPU_TRAVERSAL_MAX_NODES;
+        var index = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(maxNodes);
+        index.defaultReturnValue(-1);
+        int[] words = new int[maxNodes * 12];
+        long[] keys = needKeys ? new long[maxNodes] : null;
+        class Builder {
+            int count;
+
+            int add(long key, int level, int parent) {
+                int existing = index.get(key);
+                if (existing != -1) return existing;
+                if (this.count >= maxNodes) return -1;
+                int idx = this.count++;
+                index.put(key, idx);
+                int base = idx * 12;
+                words[base] = WorldEngine.getX(key);
+                words[base + 1] = WorldEngine.getY(key);
+                words[base + 2] = WorldEngine.getZ(key);
+                words[base + 3] = level;
+                int ce = TexturedNativeVoxyRenderer.this.builtChildExistence.get(key) & 0xFF;
+                words[base + 4] = ce;
+                words[base + 5] = parent;
+                NativeSectionMesh nodeMesh = TexturedNativeVoxyRenderer.this.meshes.get(key);
+                boolean hasMesh = nodeMesh != null;
+                words[base + 6] = (hasMesh ? 1 : 0)
+                        | (TexturedNativeVoxyRenderer.this.lodExpanded.contains(key) ? 2 : 0);
+                words[base + 7] = 1;
+                words[base + 8] = nodeMesh == null ? -1 : nodeMesh.opaqueHeader;
+                words[base + 9] = nodeMesh == null ? 0 : nodeMesh.opaqueQuads;
+                words[base + 10] = nodeMesh == null ? -1 : nodeMesh.translucentHeader;
+                words[base + 11] = nodeMesh == null ? 0 : nodeMesh.translucentQuads;
+                if (keys != null) keys[idx] = key;
+                for (int i = 0; i < 8; i++) {
+                    if ((ce & (1 << i)) == 0) continue;
+                    long child = TexturedNativeVoxyRenderer.makeChildPosition(key, i);
+                    //CPU collectNode returns true for a child outside the lateral/vertical view
+                    //frustum without needing it built, and skips children fully covered by the
+                    //vanilla radial mask. Both count as covered for parent fallback purposes.
+                    if (TexturedNativeVoxyRenderer.this.nodeOutsideFrustum(child, level - 1,
+                            TexturedNativeVoxyRenderer.this.lastTraversalMvp,
+                            TexturedNativeVoxyRenderer.this.lastTraversalCamX,
+                            TexturedNativeVoxyRenderer.this.lastTraversalCamY,
+                            TexturedNativeVoxyRenderer.this.lastTraversalCamZ)) {
+                        continue;
+                    }
+                    if (TexturedNativeVoxyRenderer.this.sectionFullyInsideMask(child,
+                            TexturedNativeVoxyRenderer.this.lastTraversalCamX,
+                            TexturedNativeVoxyRenderer.this.lastTraversalCamZ,
+                            TexturedNativeVoxyRenderer.this.lastTraversalMaskRadius)) {
+                        continue;
+                    }
+                    if (!TexturedNativeVoxyRenderer.this.builtChildExistence.containsKey(child)) {
+                        words[base + 7] = 0;
+                        continue;
+                    }
+                    int childIndex = this.add(child, level - 1, idx);
+                    if (childIndex < 0) {
+                        words[base + 7] = 0;
+                        continue;
+                    }
+                    //A child is covered either by its own mesh (it can fall back to itself) or
+                    //by a fully covered descendant tree. Without this recursive check a node
+                    //without a mesh and with a missing grandchild could silently drop the
+                    //whole branch instead of forcing the nearest ancestor mesh to render.
+                    int childBase = childIndex * 12;
+                    if (words[childBase + 6] == 0 && words[childBase + 7] == 0) words[base + 7] = 0;
+                }
+                return idx;
+            }
+        }
+        Builder builder = new Builder();
+        boolean useHigherRoots = lod3PlusEnabled();
+        int maxRootLvl = useHigherRoots ? WorldEngine.MAX_LOD_LAYER : 2;
+        for (int rootLvl = maxRootLvl; rootLvl >= 2; rootLvl--) {
+            var iterator = this.storedByLevel[rootLvl].iterator();
+            while (iterator.hasNext()) {
+                long root = iterator.nextLong();
+                if (useHigherRoots && !this.isStoredRoot(root, rootLvl)) continue;
+                if (!this.builtChildExistence.containsKey(root)) continue;
+                builder.add(root, rootLvl, -1);
+            }
+        }
+        int length = builder.count * 12;
+        int[] out = new int[length];
+        System.arraycopy(words, 0, out, 0, length);
+        if (needKeys) {
+            long[] outKeys = new long[builder.count];
+            System.arraycopy(keys, 0, outKeys, 0, builder.count);
+            this.traversalNodeKeys = outKeys;
+        } else {
+            this.traversalNodeKeys = null;
+        }
+        return out;
+    }
+
+    private void runDebugGpuTraversal() {
+        if (!debugGpuTraversalEnabled() || this.traversalProbeDone) return;
+        if (this.renderCalls <= 600 || !this.lastTraversalValid) return;
+        if (this.hiZLevels < 4 || this.hiZViews[4] == null || this.hiZSampler == null) return;
+        try {
+            int[] nodeWords = this.buildTraversalNodeTable(true);
+            if (nodeWords.length == 0) {
+                this.traversalProbeDone = true;
+                Logger.info("Voxy native GPU traversal debug: no built roots yet");
+                return;
+            }
+            if (this.traversalProbe == null) {
+                this.traversalProbe = new VulkanTraversalProbe(unwrapVulkanDevice(this.device),
+                        this.hiZViews[4], this.hiZSampler, nodeWords, this.traversalNodeKeys, 16384);
+            }
+            this.traversalProbe.run(this.lastTraversalMvp,
+                    this.lastTraversalCamX, this.lastTraversalCamY, this.lastTraversalCamZ,
+                    this.lastTraversalForwardX, this.lastTraversalForwardY, this.lastTraversalForwardZ,
+                    this.lastTraversalViewportW, this.lastTraversalViewportH,
+                    Math.max(1, this.hiZWidth >> 4), Math.max(1, this.hiZHeight >> 4),
+                    this.lastTraversalThresholdPx, this.lastTraversalMaskRadius,
+                    this.lastTraversalMaxDistance, this.lastCpuSelectedCount,
+                    Boolean.getBoolean("voxy.nativeVulkan.debugTraversalNoHiZ"));
+            this.traversalProbeDone = true;
+        } catch (Throwable t) {
+            this.traversalProbeDone = true;
+            Logger.error("Voxy native GPU traversal debug failed", t);
+        }
+    }
+
+    private void runDebugComputeProbe() {
+        if (!Boolean.getBoolean("voxy.nativeVulkan.debugComputeProbe") || this.computeProbeDone) return;
+        if (this.renderCalls <= 600 || this.hiZLevels < 5 || this.hiZViews[4] == null || this.hiZSampler == null) return;
+        try {
+            if (this.computeProbe == null) {
+                int w = Math.max(1, this.hiZWidth >> 4);
+                int h = Math.max(1, this.hiZHeight >> 4);
+                this.computeProbe = new VulkanComputeProbe(unwrapVulkanDevice(this.device),
+                        this.hiZViews[4], this.hiZSampler, w, h);
+            }
+            this.computeProbe.run();
+            this.computeProbeDone = true;
+        } catch (Throwable t) {
+            this.computeProbeDone = true;
+            Logger.error("Voxy native raw compute probe failed", t);
+        }
     }
 
     private static RenderPassLayout createOffscreenLayout() {
@@ -1197,6 +2124,68 @@ public final class TexturedNativeVoxyRenderer {
                 (WorldEngine.getX(basePos) << 1) | (childIdx & 1),
                 (WorldEngine.getY(basePos) << 1) | ((childIdx >> 2) & 1),
                 (WorldEngine.getZ(basePos) << 1) | ((childIdx >> 1) & 1));
+    }
+
+    private static long parentSectionKey(long key) {
+        int lvl = WorldEngine.getLevel(key);
+        if (lvl >= WorldEngine.MAX_LOD_LAYER) return Long.MIN_VALUE;
+        return WorldEngine.getWorldSectionId(lvl + 1,
+                WorldEngine.getX(key) >> 1, WorldEngine.getY(key) >> 1, WorldEngine.getZ(key) >> 1);
+    }
+
+    private void compareGpuSelection(it.unimi.dsi.fastutil.longs.LongArrayList cpuSelection, long[] gpuKeys) {
+        var gpuSet = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(gpuKeys);
+        gpuSet.remove(-1L);
+        var cpuSet = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(cpuSelection);
+        int cpuOnly = 0, gpuOnly = 0, both = 0;
+        for (int i = 0; i < cpuSelection.size(); i++) {
+            if (gpuSet.contains(cpuSelection.getLong(i))) both++; else cpuOnly++;
+        }
+        for (long key : gpuKeys) if (key != -1L && !cpuSet.contains(key)) gpuOnly++;
+        int coveredByAncestor = 0, coveredByChild = 0, uncovered = 0;
+        StringBuilder examples = new StringBuilder();
+        for (int i = 0; i < cpuSelection.size(); i++) {
+            long key = cpuSelection.getLong(i);
+            if (gpuSet.contains(key)) continue;
+            boolean ancestor = false;
+            long p = parentSectionKey(key);
+            for (int d = 0; d < 8 && p != Long.MIN_VALUE; d++) {
+                if (gpuSet.contains(p)) { ancestor = true; break; }
+                p = parentSectionKey(p);
+            }
+            if (ancestor) {
+                coveredByAncestor++;
+                continue;
+            }
+            boolean child = false;
+            if (WorldEngine.getLevel(key) > 0) {
+                for (int c = 0; c < 8 && !child; c++) {
+                    long ck = makeChildPosition(key, c);
+                    if (gpuSet.contains(ck)) child = true;
+                    if (!child && WorldEngine.getLevel(ck) > 0) {
+                        for (int g = 0; g < 8; g++) {
+                            if (gpuSet.contains(makeChildPosition(ck, g))) { child = true; break; }
+                        }
+                    }
+                }
+            }
+            if (child) {
+                coveredByChild++;
+                continue;
+            }
+            uncovered++;
+            if (examples.length() < 400) {
+                if (examples.length() > 0) examples.append("; ");
+                examples.append("L").append(WorldEngine.getLevel(key)).append('@')
+                        .append(WorldEngine.pprintPos(key));
+            }
+        }
+        Logger.info("Voxy GPU selection compare: cpu=" + cpuSelection.size() + " gpu=" + gpuSet.size()
+                + " both=" + both + " gpuOnly=" + gpuOnly + " cpuOnly=" + cpuOnly
+                + " cpuOnlyCoveredByGpuAncestor=" + coveredByAncestor
+                + " cpuOnlyCoveredByGpuChild=" + coveredByChild
+                + " cpuOnlyUncovered=" + uncovered
+                + (uncovered > 0 ? " examples=[" + examples + "]" : ""));
     }
 
     private boolean isStoredRoot(long key, int lvl) {
@@ -1335,6 +2324,47 @@ public final class TexturedNativeVoxyRenderer {
     }
 
     /**
+     * Cheap version of the {@code nodeScreenArea(key,...) < 0} test used while building the
+     * GPU traversal table. It skips the projected-area cross products because the caller only
+     * needs to know whether the node is completely outside the lateral/vertical frustum.
+     */
+    private boolean nodeOutsideFrustum(long key, int level, float[] mvp, float camX, float camY, float camZ) {
+        float half = 16.0f * (1 << level);
+        float centerX = (WorldEngine.getX(key) << (5 + level)) + half - camX;
+        float centerY = (WorldEngine.getY(key) << (5 + level)) + half - camY;
+        float centerZ = (WorldEngine.getZ(key) << (5 + level)) + half - camZ;
+        float x0 = centerX - half, x1 = centerX + half;
+        float y0 = centerY - half, y1 = centerY + half;
+        float z0 = centerZ - half, z1 = centerZ + half;
+        float m00 = mvp[0], m01 = mvp[4], m02 = mvp[8],  m03 = mvp[12];
+        float m10 = mvp[1], m11 = mvp[5], m12 = mvp[9],  m13 = mvp[13];
+        float m30 = mvp[3], m31 = mvp[7], m32 = mvp[11], m33 = mvp[15];
+        boolean anyFront = false;
+        boolean anyBehind = false;
+        boolean allLeft = true, allRight = true, allTop = true, allBottom = true;
+        for (int corner = 0; corner < 8; corner++) {
+            float x = ((corner & 1) != 0) ? x1 : x0;
+            float y = ((corner & 2) != 0) ? y1 : y0;
+            float z = ((corner & 4) != 0) ? z1 : z0;
+            float clipW = m30 * x + m31 * y + m32 * z + m33;
+            if (clipW > 0.0f) {
+                anyFront = true;
+                float clipX = m00 * x + m01 * y + m02 * z + m03;
+                float clipY = m10 * x + m11 * y + m12 * z + m13;
+                allLeft &= clipX < -clipW;
+                allRight &= clipX > clipW;
+                allTop &= clipY > clipW;
+                allBottom &= clipY < -clipW;
+            } else {
+                anyBehind = true;
+            }
+        }
+        if (!anyFront) return true;
+        if (anyBehind) return false;
+        return allLeft || allRight || allTop || allBottom;
+    }
+
+    /**
      * Frees LOD meshes that are beyond the current refinement radii / render radius. Without
      * this, flying around accumulates meshes in VRAM. Evicted nodes are simply requested
      * again through the normal selection tree if the camera returns.
@@ -1372,8 +2402,8 @@ public final class TexturedNativeVoxyRenderer {
         var selectedSet = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(selected);
         for (int i = 0; i < fillers.size(); i++) selectedSet.add(fillers.getLong(i));
         var toRemove = new it.unimi.dsi.fastutil.longs.LongArrayList();
-        for (var entry : this.builtChildExistence.entrySet()) {
-            long key = entry.getKey();
+        for (var entry : this.builtChildExistence.long2ByteEntrySet()) {
+            long key = entry.getLongKey();
             int lvl = WorldEngine.getLevel(key);
             float limit = lvl == 0 ? lod0Limit : (lvl == 1 ? lod1Limit : nativeRenderRadius() + 512.0f);
             if (limit > 0.0f && this.sectionNearestHorizontalSq(key, camX, camZ) <= limit * limit) continue;
@@ -1387,8 +2417,16 @@ public final class TexturedNativeVoxyRenderer {
             this.requestedByLevel[lvl].remove(key);
             this.lodExpanded.remove(key);
             NativeSectionMesh mesh = this.meshes.remove(key);
-            if (mesh != null) mesh.close();
+            if (mesh != null) this.scheduleGeometryRelease(mesh);
             this.evictedSections++;
+        }
+    }
+
+    private void rememberSelection(it.unimi.dsi.fastutil.longs.LongArrayList selection) {
+        java.util.Arrays.fill(this.selectedSectionsByLevel, 0);
+        for (int i = 0; i < selection.size(); i++) {
+            int lvl = WorldEngine.getLevel(selection.getLong(i));
+            if (lvl >= 0 && lvl <= WorldEngine.MAX_LOD_LAYER) this.selectedSectionsByLevel[lvl]++;
         }
     }
 
@@ -1403,7 +2441,9 @@ public final class TexturedNativeVoxyRenderer {
                                 float[] mvp, int viewportWidth, int viewportHeight,
                                 float screenAreaThresholdPx, boolean screenSpaceLod,
                                 it.unimi.dsi.fastutil.longs.LongArrayList out,
-                                it.unimi.dsi.fastutil.longs.LongArrayList fillers) {
+                                it.unimi.dsi.fastutil.longs.LongArrayList fillers,
+                                it.unimi.dsi.fastutil.ints.IntArrayList selectedNodeIndices,
+                                int parentNodeIndex) {
         float screenArea = Float.NaN;
         if (screenSpaceLod) {
             screenArea = this.nodeScreenArea(key, level, mvp, camX, camY, camZ, viewportWidth, viewportHeight);
@@ -1414,13 +2454,17 @@ public final class TexturedNativeVoxyRenderer {
                 return true;
             }
         }
-        Byte ceObj = this.builtChildExistence.get(key);
-        if (ceObj == null) {
+        if (!this.builtChildExistence.containsKey(key)) {
             this.requestSection(key, level);
             return false;
         }
-        byte ce = ceObj;
-        boolean hasMesh = this.meshes.containsKey(key);
+        int ce = this.builtChildExistence.get(key) & 0xFF;
+        NativeSectionMesh nodeMesh = this.meshes.get(key);
+        boolean hasMesh = nodeMesh != null;
+        boolean wasExpanded = this.lodExpanded.contains(key);
+        int nodeIndex = this.recordGpuNodes
+                ? this.recordGpuNode(key, level, parentNodeIndex, ce, hasMesh, wasExpanded, nodeMesh)
+                : -1;
         boolean wantDescend = false;
         if (level > 0 && ce != 0) {
             if (!hasMesh) {
@@ -1433,7 +2477,6 @@ public final class TexturedNativeVoxyRenderer {
                 //keep the fine state until the area falls well below the threshold. The
                 //per-node state is persistent (including while offscreen), otherwise a node
                 //at the view edge loses its state every frame and flaps parent/child.
-                boolean wasExpanded = this.lodExpanded.contains(key);
                 float threshold = screenAreaThresholdPx * (wasExpanded ? 1.0f - SCREEN_LOD_COLLAPSE_HYSTERESIS : 1.0f);
                 wantDescend = screenArea > threshold;
             } else {
@@ -1453,24 +2496,30 @@ public final class TexturedNativeVoxyRenderer {
         }
         if (wantDescend) {
             var children = new it.unimi.dsi.fastutil.longs.LongArrayList();
+            var childNodeIndices = selectedNodeIndices == null
+                    ? null : new it.unimi.dsi.fastutil.ints.IntArrayList();
             boolean allChildrenOk = true;
             for (int i = 0; i < 8; i++) {
                 if ((ce & (1 << i)) == 0) continue;
                 long child = makeChildPosition(key, i);
                 if (this.sectionFullyInsideMask(child, camX, camZ, maskRadius)) continue;
                 if (!this.collectNode(child, level - 1, camX, camY, camZ, maskRadius, lod1RefineRadius, lod0RefineRadius,
-                        mvp, viewportWidth, viewportHeight, screenAreaThresholdPx, screenSpaceLod, children, fillers)) {
+                        mvp, viewportWidth, viewportHeight, screenAreaThresholdPx, screenSpaceLod, children, fillers,
+                        childNodeIndices, nodeIndex)) {
                     allChildrenOk = false;
                 }
             }
             if (allChildrenOk) {
+                if (nodeIndex >= 0) this.gpuNodeWordsScratch[nodeIndex * 12 + 7] = 1;
                 out.addAll(children);
+                if (selectedNodeIndices != null) selectedNodeIndices.addAll(childNodeIndices);
                 if (lodOverlapFillerEnabled() && hasMesh) fillers.add(key);
                 return true;
             }
         }
         if (hasMesh) {
             out.add(key);
+            if (selectedNodeIndices != null && nodeIndex >= 0) selectedNodeIndices.add(nodeIndex);
             return true;
         }
         //No mesh and no existing children: the node's volume is empty, which still counts as
@@ -1484,7 +2533,8 @@ public final class TexturedNativeVoxyRenderer {
                                 float[] mvp, int viewportWidth, int viewportHeight,
                                 float screenAreaThresholdPx, boolean screenSpaceLod,
                                 it.unimi.dsi.fastutil.longs.LongArrayList selected,
-                                it.unimi.dsi.fastutil.longs.LongArrayList fillers) {
+                                it.unimi.dsi.fastutil.longs.LongArrayList fillers,
+                                it.unimi.dsi.fastutil.ints.IntArrayList selectedNodeIndices) {
         float lod1Radius = lod1RefineRadius();
         float lod0Radius = lod0RefineRadius();
         boolean useHigherRoots = lod3PlusEnabled();
@@ -1496,7 +2546,8 @@ public final class TexturedNativeVoxyRenderer {
                 if (useHigherRoots && !this.isStoredRoot(root, rootLvl)) continue;
                 if (!this.shouldDrawSection(root, camX, camY, camZ, maxDistance, vanillaDistanceSq)) continue;
                 this.collectNode(root, rootLvl, camX, camY, camZ, maskRadius, lod1Radius, lod0Radius,
-                        mvp, viewportWidth, viewportHeight, screenAreaThresholdPx, screenSpaceLod, selected, fillers);
+                        mvp, viewportWidth, viewportHeight, screenAreaThresholdPx, screenSpaceLod, selected, fillers,
+                        selectedNodeIndices, -1);
             }
         }
         if (!this.selectionOverlapWarned && !selected.isEmpty()) {
@@ -1563,8 +2614,9 @@ public final class TexturedNativeVoxyRenderer {
                                 float forwardX, float forwardY, float forwardZ, boolean offscreen, float projectionM11) {
         if (this.closed || this.failed) return;
         this.renderCalls++;
-        this.requestStoredSectionsNear(cameraX, cameraZ);
+        if (!(offscreen && this.gpuIndirectReady)) this.requestStoredSectionsNear(cameraX, cameraZ);
         if (this.meshes.isEmpty()) return;
+        this.uploadModelDataIfNeeded();
         if (offscreen) {
             this.ensureOffscreenPipelines();
         } else {
@@ -1699,6 +2751,15 @@ public final class TexturedNativeVoxyRenderer {
         float camX = (float) cameraX, camY = (float) cameraY, camZ = (float) cameraZ;
         var lightmapView = net.minecraft.client.Minecraft.getInstance().gameRenderer.lightmap();
 
+        if (offscreen && this.gpuIndirectReady && this.gpuTraversal != null && this.gpuTraversal.getNodeCount() > 0) {
+            pass.setIndexBuffer(this.indexBuffer, IndexType.INT);
+            long drawStart = this.debugTiming ? System.nanoTime() : 0L;
+            this.drawGpuIndirect(pass, opaquePipeline, translucentPipeline, lightmapView,
+                    this.gpuCpuSelectedCount, this.gpuTraversal.getNodeCount(), this.gpuTraversal::getIndirectSlice);
+            if (this.debugTiming) this.dbgGpuDrawNs += System.nanoTime() - drawStart;
+            return;
+        }
+
         java.util.HashMap<Long, Integer> topY = null;
         if (Boolean.getBoolean("voxy.nativeVulkan.topLayerOnly")) {
             topY = new java.util.HashMap<>();
@@ -1713,13 +2774,52 @@ public final class TexturedNativeVoxyRenderer {
 
         var selection = new it.unimi.dsi.fastutil.longs.LongArrayList();
         var fillers = new it.unimi.dsi.fastutil.longs.LongArrayList();
+        long selectionStart = this.debugTiming ? System.nanoTime() : 0L;
         this.selectSections(camX, camY, camZ, maxDistance, vanillaDistanceSq, radialMaskRadius,
-                m, selectionWidth, selectionHeight, screenAreaThresholdPx, screenSpaceLod, selection, fillers);
+                m, selectionWidth, selectionHeight, screenAreaThresholdPx, screenSpaceLod, selection, fillers, null);
         this.maybeEvictDistantDetail(camX, camZ, selection, fillers, screenSpaceLod, projectionM11, selectionHeight, subDivisionSize);
+        this.rememberSelection(selection);
+        if (this.debugTiming) this.dbgCpuSelectionNs += System.nanoTime() - selectionStart;
+        if (debugGpuTraversalEnabled()) {
+            System.arraycopy(m, 0, this.lastTraversalMvp, 0, 16);
+            this.lastTraversalCamX = camX;
+            this.lastTraversalCamY = camY;
+            this.lastTraversalCamZ = camZ;
+            this.lastTraversalForwardX = forwardX;
+            this.lastTraversalForwardY = forwardY;
+            this.lastTraversalForwardZ = forwardZ;
+            this.lastTraversalViewportW = selectionWidth;
+            this.lastTraversalViewportH = selectionHeight;
+            this.lastTraversalThresholdPx = screenAreaThresholdPx;
+            this.lastTraversalMaskRadius = radialMaskRadius;
+            this.lastTraversalMaxDistance = maxDistance;
+            this.lastCpuSelectedCount = selection.size();
+            this.lastTraversalValid = true;
+        }
+        if (debugUseGpuTraversalEnabled() && this.traversalProbe != null) {
+            long[] gpuKeys = this.traversalProbe.getSelectedKeys();
+            if (gpuKeys != null) {
+                if (gpuKeys != this.lastLoggedGpuKeys) {
+                    this.lastLoggedGpuKeys = gpuKeys;
+                    this.compareGpuSelection(selection, gpuKeys);
+                }
+                selection.clear();
+                for (long key : gpuKeys) {
+                    if (key != -1L && this.meshes.containsKey(key)) selection.add(key);
+                }
+            }
+        }
 
         boolean skipLod2 = Boolean.getBoolean("voxy.nativeVulkan.skipLod2Render");
         int maxDrawLod = Math.max(0, Math.min(WorldEngine.MAX_LOD_LAYER, Integer.getInteger("voxy.nativeVulkan.maxDrawLod", WorldEngine.MAX_LOD_LAYER)));
         pass.setIndexBuffer(this.indexBuffer, IndexType.INT);
+        if (debugUseGpuIndirectEnabled() && this.traversalProbe != null && this.traversalProbe.getNodeCount() > 0) {
+            long drawStart = this.debugTiming ? System.nanoTime() : 0L;
+            this.drawGpuIndirect(pass, opaquePipeline, translucentPipeline, lightmapView, selection.size(),
+                    this.traversalProbe.getNodeCount(), this.traversalProbe::getIndirectSlice);
+            if (this.debugTiming) this.dbgGpuDrawNs += System.nanoTime() - drawStart;
+            return;
+        }
         long drawnOpaque = 0, drawnTranslucent = 0, drawnQuadsOpaque = 0, drawnQuadsTranslucent = 0;
         long drawnFillers = 0, drawnQuadsFillers = 0;
 
@@ -1752,6 +2852,9 @@ public final class TexturedNativeVoxyRenderer {
                 pass.pushConstants(this.constants);
                 pass.setUniform("blockAtlas", this.atlasView, this.atlasSampler);
                 pass.setUniform("lightmap", lightmapView, this.lightmapSampler);
+                pass.setUniform("voxyModelData", this.modelDataBuffer);
+                pass.setUniform("voxyQuads", this.globalQuads);
+                pass.setUniform("voxySections", this.globalSections);
                 var ordered = translucentPass ? translucentOrder : selection;
                 for (int si = 0; si < ordered.size(); si++) {
                     long key = ordered.getLong(si);
@@ -1772,13 +2875,13 @@ public final class TexturedNativeVoxyRenderer {
                         if (maxSy == null || WorldEngine.getY(mesh.key) != maxSy) continue;
                     }
                     if (translucentPass) {
-                        pass.setVertexBuffer(0, mesh.translucentBuffer.slice());
-                        pass.drawIndexed(mesh.translucentQuads * 6, 1, 0, 0, 0);
+                        if (mesh.translucentHeader < 0) continue;
+                        pass.drawIndexed(mesh.translucentQuads * 6, 1, 0, 0, mesh.translucentHeader);
                         drawnTranslucent++;
                         drawnQuadsTranslucent += mesh.translucentQuads;
                     } else {
-                        pass.setVertexBuffer(0, mesh.opaqueBuffer.slice());
-                        pass.drawIndexed(mesh.opaqueQuads * 6, 1, 0, 0, 0);
+                        if (mesh.opaqueHeader < 0) continue;
+                        pass.drawIndexed(mesh.opaqueQuads * 6, 1, 0, 0, mesh.opaqueHeader);
                         drawnOpaque++;
                         drawnQuadsOpaque += mesh.opaqueQuads;
                     }
@@ -1789,6 +2892,9 @@ public final class TexturedNativeVoxyRenderer {
             pass.pushConstants(this.constants);
             pass.setUniform("blockAtlas", this.atlasView, this.atlasSampler);
             pass.setUniform("lightmap", lightmapView, this.lightmapSampler);
+            pass.setUniform("voxyModelData", this.modelDataBuffer);
+            pass.setUniform("voxyQuads", this.globalQuads);
+            pass.setUniform("voxySections", this.globalSections);
             for (int si = 0; si < selection.size(); si++) {
                 long key = selection.getLong(si);
                 NativeSectionMesh mesh = this.meshes.get(key);
@@ -1801,8 +2907,8 @@ public final class TexturedNativeVoxyRenderer {
                     Integer maxSy = topFilter.get(col);
                     if (maxSy == null || WorldEngine.getY(mesh.key) != maxSy) continue;
                 }
-                pass.setVertexBuffer(0, mesh.opaqueBuffer.slice());
-                pass.drawIndexed(mesh.opaqueQuads * 6, 1, 0, 0, 0);
+                if (mesh.opaqueHeader < 0) continue;
+                pass.drawIndexed(mesh.opaqueQuads * 6, 1, 0, 0, mesh.opaqueHeader);
                 drawnOpaque++;
                 drawnQuadsOpaque += mesh.opaqueQuads;
             }
@@ -1814,6 +2920,9 @@ public final class TexturedNativeVoxyRenderer {
                 pass.pushConstants(this.constants);
                 pass.setUniform("blockAtlas", this.atlasView, this.atlasSampler);
                 pass.setUniform("lightmap", lightmapView, this.lightmapSampler);
+                pass.setUniform("voxyModelData", this.modelDataBuffer);
+                pass.setUniform("voxyQuads", this.globalQuads);
+                pass.setUniform("voxySections", this.globalSections);
                 for (int fi = 0; fi < fillers.size(); fi++) {
                     long key = fillers.getLong(fi);
                     NativeSectionMesh mesh = this.meshes.get(key);
@@ -1825,8 +2934,8 @@ public final class TexturedNativeVoxyRenderer {
                         Integer maxSy = topFilter.get(col);
                         if (maxSy == null || WorldEngine.getY(mesh.key) != maxSy) continue;
                     }
-                    pass.setVertexBuffer(0, mesh.opaqueBuffer.slice());
-                    pass.drawIndexed(mesh.opaqueQuads * 6, 1, 0, 0, 0);
+                    if (mesh.opaqueHeader < 0) continue;
+                    pass.drawIndexed(mesh.opaqueQuads * 6, 1, 0, 0, mesh.opaqueHeader);
                     drawnFillers++;
                     drawnQuadsFillers += mesh.opaqueQuads;
                 }
@@ -1836,6 +2945,9 @@ public final class TexturedNativeVoxyRenderer {
             pass.pushConstants(this.constants);
             pass.setUniform("blockAtlas", this.atlasView, this.atlasSampler);
             pass.setUniform("lightmap", lightmapView, this.lightmapSampler);
+            pass.setUniform("voxyModelData", this.modelDataBuffer);
+            pass.setUniform("voxyQuads", this.globalQuads);
+            pass.setUniform("voxySections", this.globalSections);
             for (int si = 0; si < translucentOrder.size(); si++) {
                 long key = translucentOrder.getLong(si);
                 NativeSectionMesh mesh = this.meshes.get(key);
@@ -1848,8 +2960,8 @@ public final class TexturedNativeVoxyRenderer {
                     Integer maxSy = topFilter.get(col);
                     if (maxSy == null || WorldEngine.getY(mesh.key) != maxSy) continue;
                 }
-                pass.setVertexBuffer(0, mesh.translucentBuffer.slice());
-                pass.drawIndexed(mesh.translucentQuads * 6, 1, 0, 0, 0);
+                if (mesh.translucentHeader < 0) continue;
+                pass.drawIndexed(mesh.translucentQuads * 6, 1, 0, 0, mesh.translucentHeader);
                 drawnTranslucent++;
                 drawnQuadsTranslucent += mesh.translucentQuads;
             }
@@ -1864,6 +2976,28 @@ public final class TexturedNativeVoxyRenderer {
 
     private long drawnOpaque, drawnTranslucent, drawnQuadsOpaque, drawnQuadsTranslucent;
     private long drawnFillers, drawnQuadsFillers;
+
+    private void drawGpuIndirect(RenderPass pass, CompiledRenderPipeline opaquePipeline,
+                                 CompiledRenderPipeline translucentPipeline, GpuTextureView lightmapView,
+                                 int cpuSelectionCount, int nodeCount,
+                                 java.util.function.IntFunction<GpuBufferSlice> regionSlices) {
+        if (!this.gpuIndirectLogged) {
+            this.gpuIndirectLogged = true;
+            Logger.info("Voxy native GPU indirect draw path: nodes=" + nodeCount
+                    + ", cpuSelected=" + cpuSelectionCount + ", regions=4");
+        }
+        for (int region = 0; region < 4; region++) {
+            boolean translucent = region == 1 || region == 3;
+            pass.setPipeline(translucent ? translucentPipeline : opaquePipeline);
+            pass.pushConstants(this.constants);
+            pass.setUniform("blockAtlas", this.atlasView, this.atlasSampler);
+            pass.setUniform("lightmap", lightmapView, this.lightmapSampler);
+            pass.setUniform("voxyModelData", this.modelDataBuffer);
+            pass.setUniform("voxyQuads", this.globalQuads);
+            pass.setUniform("voxySections", this.globalSections);
+            pass.drawIndexedIndirect(regionSlices.apply(region), nodeCount);
+        }
+    }
     private int diagFarRoots, diagFarRootsShould, diagFarRootsBuilt, diagFarRootsMeshed, diagFarRootsSelected;
     private int diagSelectedFar2048;
     private float diagSelectedMaxNearest;
@@ -1896,21 +3030,41 @@ public final class TexturedNativeVoxyRenderer {
     }
 
     public void addDebugInfo(List<String> debug) {
-        StringBuilder levels = new StringBuilder();
-        for (int lvl = 0; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
-            if (this.uploadedSectionsByLevel[lvl] == 0) continue;
-            if (levels.length() > 0) levels.append(' ');
-            levels.append('L').append(lvl).append('=').append(this.uploadedSectionsByLevel[lvl]).append('/').append(this.uploadedQuadsByLevel[lvl]).append("q");
+        int[] liveSections = new int[WorldEngine.MAX_LOD_LAYER + 1];
+        long[] liveQuads = new long[WorldEngine.MAX_LOD_LAYER + 1];
+        for (NativeSectionMesh mesh : this.meshes.values()) {
+            int lvl = WorldEngine.getLevel(mesh.key);
+            liveSections[lvl]++;
+            liveQuads[lvl] += mesh.opaqueQuads + mesh.translucentQuads;
         }
+        StringBuilder live = new StringBuilder();
+        for (int lvl = 0; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
+            if (liveSections[lvl] == 0) continue;
+            if (live.length() > 0) live.append(' ');
+            live.append('L').append(lvl).append('=').append(liveSections[lvl]).append('/').append(liveQuads[lvl]).append('q');
+        }
+        StringBuilder selected = new StringBuilder();
+        for (int lvl = 0; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
+            if (this.selectedSectionsByLevel[lvl] == 0) continue;
+            if (selected.length() > 0) selected.append(' ');
+            selected.append('L').append(lvl).append('=').append(this.selectedSectionsByLevel[lvl]);
+        }
+        //F3 draws each list entry as a whole line without wrapping. Keep each entry short enough
+        //to fit the overlay instead of relying on the debug screen to clip one very long line.
         debug.add("[Native Vulkan textured] sections=" + this.meshes.size() + " drawn=" + (this.drawnOpaque + this.drawnTranslucent)
                 + " quads=" + (this.drawnQuadsOpaque + this.drawnQuadsTranslucent) + " fillers=" + this.drawnFillers
-                + "/" + this.drawnQuadsFillers + "q pendingBuilt=" + this.queuedBuilt.get()
-                + " decoded=" + this.decodedSections + " uploaded=" + this.uploadedSections + " evicted=" + this.evictedSections
-                + " levels[" + levels + "]"
-                + " farRoots[s=" + this.diagFarRoots + ",d=" + this.diagFarRootsShould + ",b=" + this.diagFarRootsBuilt
+                + "/" + this.drawnQuadsFillers + "q pendingBuilt=" + this.queuedBuilt.get());
+        debug.add("decoded=" + this.decodedSections + " uploaded=" + this.uploadedSections + " evicted=" + this.evictedSections);
+        if (live.length() > 0) {
+            debug.add("live[" + live + "]");
+        }
+        if (selected.length() > 0) {
+            debug.add("selected[" + selected + "]");
+        }
+        debug.add("farRoots[s=" + this.diagFarRoots + ",d=" + this.diagFarRootsShould + ",b=" + this.diagFarRootsBuilt
                 + ",m=" + this.diagFarRootsMeshed + ",sel=" + this.diagFarRootsSelected + "]"
-                + " selFar2048=" + this.diagSelectedFar2048 + " maxSelDist=" + (int) this.diagSelectedMaxNearest
-                + " subDivScale=" + subDivisionSizeScale() + " refine=[l3=" + lod3RefineRadius()
+                + " selFar2048=" + this.diagSelectedFar2048 + " maxSelDist=" + (int) this.diagSelectedMaxNearest);
+        debug.add("subDivScale=" + subDivisionSizeScale() + " refine=[l3=" + lod3RefineRadius()
                 + ",l2=" + lod2RefineRadius() + ",l1=" + lod1RefineRadius() + ",l0=" + lod0RefineRadius() + "]"
                 + " screenLod=" + (screenSpaceLodEnabled() ? "on" : "off")
                 + (this.failed ? " FAILED" : ""));
@@ -1926,6 +3080,9 @@ public final class TexturedNativeVoxyRenderer {
         }
         this.meshes.clear();
         if (this.indexBuffer != null) { try { this.indexBuffer.close(); } catch (Throwable ignored) {} this.indexBuffer = null; }
+        if (this.globalQuads != null) { try { this.globalQuads.close(); } catch (Throwable ignored) {} this.globalQuads = null; }
+        if (this.globalSections != null) { try { this.globalSections.close(); } catch (Throwable ignored) {} this.globalSections = null; }
+        if (this.modelDataBuffer != null) { try { this.modelDataBuffer.close(); } catch (Throwable ignored) {} this.modelDataBuffer = null; }
         if (this.opaquePipeline != null) { try { this.opaquePipeline.close(); } catch (Throwable ignored) {} this.opaquePipeline = null; }
         if (this.translucentPipeline != null) { try { this.translucentPipeline.close(); } catch (Throwable ignored) {} this.translucentPipeline = null; }
         if (this.opaqueFillerPipeline != null) { try { this.opaqueFillerPipeline.close(); } catch (Throwable ignored) {} this.opaqueFillerPipeline = null; }
@@ -1937,27 +3094,42 @@ public final class TexturedNativeVoxyRenderer {
         if (this.atlasView != null) { try { this.atlasView.close(); } catch (Throwable ignored) {} this.atlasView = null; }
         if (this.atlasSampler != null) { try { this.atlasSampler.close(); } catch (Throwable ignored) {} this.atlasSampler = null; }
         if (this.atlasTexture != null) { try { this.atlasTexture.close(); } catch (Throwable ignored) {} this.atlasTexture = null; }
+        this.closeHiZ();
+        if (this.computeProbe != null) { try { this.computeProbe.close(); } catch (Throwable ignored) {} this.computeProbe = null; }
+        if (this.traversalProbe != null) { try { this.traversalProbe.close(); } catch (Throwable ignored) {} this.traversalProbe = null; }
+        if (this.gpuTraversal != null) { try { this.gpuTraversal.close(); } catch (Throwable ignored) {} this.gpuTraversal = null; }
+        for (VulkanGpuTraversal old : this.retiredGpuTraversals) {
+            try { old.close(); } catch (Throwable ignored) {}
+        }
+        this.retiredGpuTraversals.clear();
+        if (this.hiZPipeline != null) { try { this.hiZPipeline.close(); } catch (Throwable ignored) {} this.hiZPipeline = null; }
+        if (this.hiZSampler != null) { try { this.hiZSampler.close(); } catch (Throwable ignored) {} this.hiZSampler = null; }
         Logger.info("Voxy textured native Vulkan renderer closed (uploaded sections: " + this.uploadedSections + ")");
     }
 
     private static final class NativeSectionMesh {
         final long key;
-        final GpuBuffer opaqueBuffer;
+        final int opaqueHeader;
         final int opaqueQuads;
-        final GpuBuffer translucentBuffer;
+        final int opaqueOffset;
+        final int translucentHeader;
         final int translucentQuads;
+        final int translucentOffset;
 
-        NativeSectionMesh(long key, GpuBuffer opaqueBuffer, int opaqueQuads, GpuBuffer translucentBuffer, int translucentQuads) {
+        NativeSectionMesh(long key, GlobalGeometryAllocation opaque, int opaqueQuads,
+                          GlobalGeometryAllocation translucent, int translucentQuads) {
             this.key = key;
-            this.opaqueBuffer = opaqueBuffer;
+            this.opaqueHeader = opaque == null ? -1 : opaque.headerIndex;
+            this.opaqueOffset = opaque == null ? 0 : opaque.quadOffset;
             this.opaqueQuads = opaqueQuads;
-            this.translucentBuffer = translucentBuffer;
+            this.translucentHeader = translucent == null ? -1 : translucent.headerIndex;
+            this.translucentOffset = translucent == null ? 0 : translucent.quadOffset;
             this.translucentQuads = translucentQuads;
         }
 
         void close() {
-            if (this.opaqueBuffer != null) this.opaqueBuffer.close();
-            if (this.translucentBuffer != null) this.translucentBuffer.close();
+            //Geometry ranges are released with a deferred allocator release; see
+            //scheduleGeometryRelease/processGeometryReleases in the renderer.
         }
     }
 }

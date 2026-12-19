@@ -33,6 +33,7 @@ public class VoxyDebugScreenEntry implements DebugScreenEntry {
 
         if (vrs != null) {
             List<String> renderLines = new ArrayList<>();
+            renderLines.add("version=" + VoxyCommon.MOD_VERSION);
             vrs.addDebugInfo(renderLines);
             lines.addToGroup(DebugEntries.RENDER_DEBUG_GROUP, renderLines);
         }

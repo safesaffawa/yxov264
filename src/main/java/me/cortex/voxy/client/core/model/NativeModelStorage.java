@@ -15,12 +15,14 @@ public final class NativeModelStorage {
     public static final int TILE_HEIGHT = ModelFactory.MODEL_TEXTURE_SIZE * 2;
     public static final int ATLAS_WIDTH = ATLAS_COLUMNS * TILE_WIDTH;
     public static final int ATLAS_HEIGHT = (MAX_MODELS / ATLAS_COLUMNS) * TILE_HEIGHT;
-    private static final int MODEL_WORDS = ModelStore.MODEL_SIZE / 4;
+    public static final int MODEL_WORDS = ModelStore.MODEL_SIZE / 4;
+    public static final int COLOUR_COUNT = 1 << 16;
 
     public static final int MIP_LEVELS = 5;
 
     private final int[] modelData = new int[MODEL_WORDS * MAX_MODELS];
-    private final int[] colourData = new int[1 << 16];
+    private final int[] colourData = new int[COLOUR_COUNT];
+    private volatile long dataVersion;
     private final int[][] atlasMips = new int[MIP_LEVELS][];
     private final IntOpenHashSet dirtyModels = new IntOpenHashSet();
 
@@ -85,6 +87,7 @@ public final class NativeModelStorage {
             }
         }
         this.dirtyModels.add(modelId);
+        this.dataVersion++;
     }
 
     public void uploadBiomeData(long colourAddress, int colourCount, long pairsAddress, int pairCount) {
@@ -99,6 +102,12 @@ public final class NativeModelStorage {
                 this.modelData[modelId * MODEL_WORDS + 7] = biomeIndex;
             }
         }
+        this.dataVersion++;
+    }
+
+    /** Monotonic version for model/colour GPU buffer invalidation. */
+    public long getDataVersion() {
+        return this.dataVersion;
     }
 
     public int[] getModelData() {

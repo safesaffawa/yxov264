@@ -262,6 +262,7 @@ public class VoxyRenderSystem {
 
     private static final java.util.concurrent.atomic.AtomicInteger VOXY_PROJECTION_LOGGED = new java.util.concurrent.atomic.AtomicInteger();
     private static final java.util.concurrent.atomic.AtomicBoolean VOXY_DEPTH_WARNING = new java.util.concurrent.atomic.AtomicBoolean();
+    private static int DEBUG_FPS_COUNTER;
 
     public boolean isNativeVulkanBackend() {
         return this.nativeRenderer != null;
@@ -286,10 +287,26 @@ public class VoxyRenderSystem {
         float near = getVanillaRenderDistance() <= 32.0f ? 8f : 16f;
         near = VoxyClient.disableSodiumChunkRender() ? 0.1f : near;
         var voxyProjection = computeProjectionMat(this.properties, baseProjection, near, far);
-        var mvp = new Matrix4f(voxyProjection).mul(cameraState.viewRotationMatrix);
+        Matrix4f mvp = new Matrix4f(voxyProjection).mul(cameraState.viewRotationMatrix);
         float forwardX = -cameraState.viewRotationMatrix.m02();
         float forwardY = -cameraState.viewRotationMatrix.m12();
         float forwardZ = -cameraState.viewRotationMatrix.m22();
+        if (Boolean.getBoolean("voxy.nativeVulkan.debugYawSweep")) {
+            //Debug-only synthetic yaw sweep for validating frame-to-frame Hi-Z/command stability.
+            //It rotates only Voxy's view (both CPU and GPU paths use the same modified matrices).
+            //Drive the debug sweep from the renderer's frame counter so CPU and GPU
+            //comparison runs use the same synthetic view at the same capture frame.
+            long sweepCounter = this.nativeRenderer.getDebugRenderCalls();
+            int yawStep = (int) ((sweepCounter / 60L) % 360L);
+            if (yawStep != 0) {
+                Matrix4f rotation = new Matrix4f().rotateY((float) Math.toRadians(yawStep));
+                Matrix4f rotatedView = new Matrix4f(rotation).mul(cameraState.viewRotationMatrix);
+                mvp = new Matrix4f(voxyProjection).mul(rotatedView);
+                forwardX = -rotatedView.m02();
+                forwardY = -rotatedView.m12();
+                forwardZ = -rotatedView.m22();
+            }
+        }
         double cameraX = cameraState.pos.x, cameraY = cameraState.pos.y, cameraZ = cameraState.pos.z;
         if (VoxyCommon.IS_MINE_IN_ABYSS) {
             int sector = (((int) Math.floor(cameraX) >> 4) + 512) >> 10;
@@ -301,6 +318,13 @@ public class VoxyRenderSystem {
         this.nativeRenderer.renderOffscreen(mvp, cameraX, cameraY, cameraZ, this.offscreenFogParameters,
                 baseProjection.m22(), baseProjection.m32(), forwardX, forwardY, forwardZ,
                 target.width, target.height, voxyProjection.m11());
+        if (Boolean.getBoolean("voxy.nativeVulkan.debugFps") && (++DEBUG_FPS_COUNTER % 600 == 0)) {
+            int yawStep = Boolean.getBoolean("voxy.nativeVulkan.debugYawSweep")
+                    ? (int) ((this.nativeRenderer.getDebugRenderCalls() / 60L) % 360L) : -1;
+            Logger.info("Voxy debug FPS: " + Minecraft.getInstance().getFps()
+                    + ", gpuIndirect=" + Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.gpuIndirect", "true"))
+                    + ", yawStep=" + yawStep + ", renderCalls=" + this.nativeRenderer.getDebugRenderCalls());
+        }
     }
 
     public void renderNative(net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices matrices, FogParameters fogParameters, net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform camera, com.mojang.renderpearl.api.commands.RenderPass pass) {
