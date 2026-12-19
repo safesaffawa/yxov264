@@ -26,12 +26,17 @@ public class IrisUtil {
     public static final boolean IRIS_INSTALLED = FabricLoader.getInstance().isModLoaded("iris");
     public static final boolean SHADER_SUPPORT = true;
 
-    //Iris 26.4's standard shader path no longer gets the global VOXY define. Photon's Voxy shading path rendered the first-person hand black.
-    //Voxy's own terrain patch shaders still receive VOXY (see MixinIncludeProcessor), so Voxy LOD rendering stays enabled.
-    public static final boolean STANDARD_SHADER_VOXY_HOOK = false;
+    //Photon's Voxy shading path renders the first-person hand black on Iris 26.4. Keep Photon (and any other
+    //unverified pack) on the depth-only compatibility path; Steadfast gets the full standard-shader VOXY hook.
+    private static volatile boolean fullStandardVoxyPathForCurrentPack;
 
-    //With the standard shader hook off, packs need the Voxy depth in the vanilla depth buffer to shade LOD terrain normally.
-    public static final boolean FORCE_VOXY_DEPTH_TO_VANILLA = true;
+    public static void setCurrentShaderPackName(String name) {
+        fullStandardVoxyPathForCurrentPack = name != null && name.toLowerCase(java.util.Locale.ROOT).contains("steadfast");
+    }
+
+    public static boolean useFullStandardVoxyPath() {
+        return fullStandardVoxyPathForCurrentPack;
+    }
 
 
     private static boolean irisShadowActive0() {

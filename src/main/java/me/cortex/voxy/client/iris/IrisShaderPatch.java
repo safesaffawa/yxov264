@@ -264,9 +264,9 @@ public class IrisShaderPatch {
     }
 
     public boolean emitToVanillaDepth() {
-        //Standard shader packs no longer receive the VOXY macro in the Iris 26.4 compatibility mode, so expose
-        //Voxy's depth through the vanilla depth buffer; pack shading can then still see the LOD terrain.
-        return IrisUtil.FORCE_VOXY_DEPTH_TO_VANILLA || !this.patchData.excludeLodsFromVanillaDepth;
+        //Packs on the compatibility path do not receive the VOXY standard-shader hook, so expose Voxy's depth
+        //through the vanilla depth buffer; packs on the full path keep their own LOD-depth decision.
+        return !IrisUtil.useFullStandardVoxyPath() || !this.patchData.excludeLodsFromVanillaDepth;
     }
 
     public float[] getRenderScale() {
