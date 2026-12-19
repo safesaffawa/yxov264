@@ -76,7 +76,6 @@ public class VoxyRenderSystem {
 
     private final @Nullable AbstractRenderPipeline pipeline;
     private final RenderProperties properties;
-    private final @Nullable TexturedNativeVoxyRenderer nativeRenderer;
 
     private static AbstractSectionRenderer.Factory<?,? extends IGeometryData> getRenderBackendFactory() {
         //TODO: need todo a thing where selects optimal section render based on if supports the pipeline and geometry data type
@@ -88,9 +87,6 @@ public class VoxyRenderSystem {
         // than timeout, we keep the world acquired
         world.acquireRef();
         Logger.info("Creating Voxy render system");
-        if (Boolean.getBoolean("voxy.debug.renderStatistics")) {
-            me.cortex.voxy.client.RenderStatistics.enabled = true;
-        }
 
         System.gc();
 
@@ -102,40 +98,6 @@ public class VoxyRenderSystem {
 
         this.worldIn = world;
         this.properties = RenderProperties.getRenderProperties();
-        String backendName = com.mojang.blaze3d.systems.RenderSystem.getDevice().getDeviceInfo().backendName();
-        if (backendName.equalsIgnoreCase("Vulkan")) {
-            ModelBakerySubsystem nativeModels = null;
-            RenderGenerationService nativeGen = null;
-            try {
-                nativeModels = new ModelBakerySubsystem(world.getMapper(), true);
-                nativeGen = new RenderGenerationService(world, nativeModels, sm, false);
-                this.modelService = nativeModels;
-                this.renderGen = nativeGen;
-                this.geometryData = null;
-                this.nodeManager = null;
-                this.nodeCleaner = null;
-                this.traversal = null;
-                this.geoRef = null;
-                this.renderDistanceTracker = null;
-                this.boundOutlineRenderer = null;
-                this.visbleSectionStream = null;
-                this.viewportSelector = null;
-                this.pipeline = null;
-                TexturedNativeVoxyRenderer nativeVk = new TexturedNativeVoxyRenderer(world, nativeModels, nativeGen);
-                this.nativeRenderer = nativeVk;
-                nativeGen.setResultConsumer(nativeVk::acceptBuiltSection);
-                Arrays.stream(world.getMapper().getBiomeEntries()).forEach(nativeModels::addBiome);
-                world.getMapper().setBiomeCallback(nativeModels::addBiome);
-                voxy$captureNativeBlockAtlas(nativeModels);
-            } catch (RuntimeException e) {
-                try { if (nativeGen != null) nativeGen.shutdown(); } catch (Throwable ignored) {}
-                try { if (nativeModels != null) nativeModels.shutdown(); } catch (Throwable ignored) {}
-                world.releaseRef();
-                throw e;
-            }
-            return;
-        }
-        this.nativeRenderer = null;
 
         //Fking HATE EVERYTHING AAAAAAAAAAAAAAAA
         int[] oldBufferBindings = new int[10];
@@ -227,166 +189,7 @@ public class VoxyRenderSystem {
     }
 
 
-    private static void voxy$captureNativeBlockAtlas(ModelBakerySubsystem modelService) {
-        try {
-            var device = com.mojang.blaze3d.systems.RenderSystem.getDevice();
-            var atlas = Minecraft.getInstance().getTextureManager()
-                    .getTexture(net.minecraft.resources.Identifier.fromNamespaceAndPath("minecraft", "textures/atlas/blocks.png"))
-                    .textureView().texture();
-            if (atlas.getFormat() != com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM) {
-                throw new IllegalStateException("Block atlas is not RGBA8: " + atlas.getFormat());
-            }
-            int width = atlas.getWidth(0);
-            int height = atlas.getHeight(0);
-            com.mojang.renderpearl.api.buffers.GpuBuffer buffer = device.createBuffer(() -> "Voxy native block atlas readback",
-                    com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_MAP_READ | com.mojang.renderpearl.api.buffers.GpuBuffer.USAGE_COPY_DST,
-                    (long) width * height * 4L);
-            device.createCommandEncoder().copyTextureToBuffer(atlas, buffer, 0L, 0);
-            com.mojang.blaze3d.systems.RenderSystem.queueFencedTask(() -> {
-                try (var view = buffer.map(true, false)) {
-                    var data = view.data();
-                    int[] pixels = new int[width * height];
-                    for (int i = 0; i < pixels.length; i++) pixels[i] = data.getInt(i * 4);
-                    modelService.setNativeAtlasPixels(pixels, width, height);
-                    Logger.info("Voxy native Vulkan read block atlas pixels " + width + "x" + height);
-                } catch (Throwable t) {
-                    Logger.error("Voxy native Vulkan block atlas readback failed", t);
-                } finally {
-                    buffer.close();
-                }
-            });
-        } catch (Throwable t) {
-            Logger.error("Voxy native Vulkan could not schedule block atlas readback", t);
-        }
-    }
-
-    private static final java.util.concurrent.atomic.AtomicInteger VOXY_PROJECTION_LOGGED = new java.util.concurrent.atomic.AtomicInteger();
-    private static final java.util.concurrent.atomic.AtomicBoolean VOXY_DEPTH_WARNING = new java.util.concurrent.atomic.AtomicBoolean();
-    private static int DEBUG_FPS_COUNTER;
-
-    public boolean isNativeVulkanBackend() {
-        return this.nativeRenderer != null;
-    }
-
-    public void tickNativeBackend() {
-        if (this.nativeRenderer != null) {
-            this.nativeRenderer.tick();
-        }
-    }
-
-    private FogParameters offscreenFogParameters;
-    private int fogCompareCounter;
-
-    public void renderNativeOffscreen(FogParameters currentFog) {
-        if (this.nativeRenderer == null || !TexturedNativeVoxyRenderer.offscreenEnabled()) return;
-        var mc = Minecraft.getInstance();
-        var cameraState = mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState;
-        if (!cameraState.initialized) return;
-        var baseProjection = NativeLevelProjection.get(cameraState.projectionMatrix);
-        float far = 3000 * 16;
-        float near = getVanillaRenderDistance() <= 32.0f ? 8f : 16f;
-        near = VoxyClient.disableSodiumChunkRender() ? 0.1f : near;
-        var voxyProjection = computeProjectionMat(this.properties, baseProjection, near, far);
-        Matrix4f mvp = new Matrix4f(voxyProjection).mul(cameraState.viewRotationMatrix);
-        float forwardX = -cameraState.viewRotationMatrix.m02();
-        float forwardY = -cameraState.viewRotationMatrix.m12();
-        float forwardZ = -cameraState.viewRotationMatrix.m22();
-        if (Boolean.getBoolean("voxy.nativeVulkan.debugYawSweep")) {
-            //Debug-only synthetic yaw sweep for validating frame-to-frame Hi-Z/command stability.
-            //It rotates only Voxy's view (both CPU and GPU paths use the same modified matrices).
-            //Drive the debug sweep from the renderer's frame counter so CPU and GPU
-            //comparison runs use the same synthetic view at the same capture frame.
-            long sweepCounter = this.nativeRenderer.getDebugRenderCalls();
-            int yawStep = (int) ((sweepCounter / 60L) % 360L);
-            if (yawStep != 0) {
-                Matrix4f rotation = new Matrix4f().rotateY((float) Math.toRadians(yawStep));
-                Matrix4f rotatedView = new Matrix4f(rotation).mul(cameraState.viewRotationMatrix);
-                mvp = new Matrix4f(voxyProjection).mul(rotatedView);
-                forwardX = -rotatedView.m02();
-                forwardY = -rotatedView.m12();
-                forwardZ = -rotatedView.m22();
-            }
-        }
-        double cameraX = cameraState.pos.x, cameraY = cameraState.pos.y, cameraZ = cameraState.pos.z;
-        if (VoxyCommon.IS_MINE_IN_ABYSS) {
-            int sector = (((int) Math.floor(cameraX) >> 4) + 512) >> 10;
-            cameraX -= sector << 14;
-            cameraY += (16 + (256 - 32 - sector * 30)) * 16;
-        }
-        var target = mc.gameRenderer.mainRenderTarget();
-        this.offscreenFogParameters = currentFog != null ? currentFog : this.nativeRenderer.getLastFogParameters();
-        this.nativeRenderer.renderOffscreen(mvp, cameraX, cameraY, cameraZ, this.offscreenFogParameters,
-                baseProjection.m22(), baseProjection.m32(), forwardX, forwardY, forwardZ,
-                target.width, target.height, voxyProjection.m11());
-        if (Boolean.getBoolean("voxy.nativeVulkan.debugFps") && (++DEBUG_FPS_COUNTER % 600 == 0)) {
-            int yawStep = Boolean.getBoolean("voxy.nativeVulkan.debugYawSweep")
-                    ? (int) ((this.nativeRenderer.getDebugRenderCalls() / 60L) % 360L) : -1;
-            Logger.info("Voxy debug FPS: " + Minecraft.getInstance().getFps()
-                    + ", gpuIndirect=" + Boolean.parseBoolean(System.getProperty("voxy.nativeVulkan.gpuIndirect", "true"))
-                    + ", yawStep=" + yawStep + ", renderCalls=" + this.nativeRenderer.getDebugRenderCalls());
-        }
-    }
-
-    public void renderNative(net.caffeinemc.mods.sodium.client.render.chunk.ChunkRenderMatrices matrices, FogParameters fogParameters, net.caffeinemc.mods.sodium.client.render.viewport.CameraTransform camera, com.mojang.renderpearl.api.commands.RenderPass pass) {
-        if (this.nativeRenderer == null) return;
-        if (TexturedNativeVoxyRenderer.offscreenEnabled()) {
-            if (Boolean.getBoolean("voxy.nativeVulkan.debugFog")) {
-                int compareFrame = ++this.fogCompareCounter;
-                if (compareFrame == 1 || compareFrame == 10 || compareFrame == 100
-                        || compareFrame == 500 || compareFrame == 1000) {
-                    Logger.info("Voxy fog compare #" + compareFrame + ": current=" + this.offscreenFogParameters
-                            + " cutout=" + fogParameters
-                            + " equal=" + java.util.Objects.equals(this.offscreenFogParameters, fogParameters));
-                }
-            }
-            this.nativeRenderer.renderComposite(pass, matrices.projection().m22(), matrices.projection().m32(), fogParameters);
-            return;
-        }
-        float far = 3000 * 16;
-        float near = getVanillaRenderDistance() <= 32.0f ? 8f : 16f;
-        near = VoxyClient.disableSodiumChunkRender() ? 0.1f : near;
-        var voxyProjection = computeProjectionMat(this.properties, matrices.projection(), near, far);
-        if (Boolean.getBoolean("voxy.nativeVulkan.debugProjection") && VOXY_PROJECTION_LOGGED.incrementAndGet() == 40) {
-            var rawProj = Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState.cameraRenderState.projectionMatrix;
-            var rawCopy = new Matrix4f(rawProj);
-            Logger.info("Voxy projection dbg props=" + this.properties + " zero=" + com.mojang.blaze3d.systems.RenderSystem.getDevice().getDeviceInfo().isZZeroToOne()
-                    + " raw=[m00=" + rawCopy.m00() + ",m11=" + rawCopy.m11() + ",m22=" + rawCopy.m22() + ",m23=" + rawCopy.m23() + ",m32=" + rawCopy.m32() + "]"
-                    + " base=[m22=" + matrices.projection().m22() + ",m23=" + matrices.projection().m23() + ",m32=" + matrices.projection().m32() + "]"
-                    + " voxy=[m00=" + voxyProjection.m00() + ",m11=" + voxyProjection.m11() + ",m22=" + voxyProjection.m22() + ",m23=" + voxyProjection.m23() + ",m32=" + voxyProjection.m32() + "]"
-                    + " near=" + near + " far=" + far
-                    + " baseDepth=[A=" + matrices.projection().m22() + ",B=" + matrices.projection().m32() + ",C=" + matrices.projection().m23() + "]"
-                    + " fwd=[" + (-matrices.modelView().m02()) + "," + (-matrices.modelView().m12()) + "," + (-matrices.modelView().m22()) + "]");
-        }
-        var mvp = new Matrix4f(voxyProjection).mul(matrices.modelView());
-        //Depth compatibility: Voxy renders with a much larger far plane than the shared vanilla depth
-        //buffer, so its native depth values are not comparable with Sodium/vanilla depth. We extract
-        //the vanilla projection's depth mapping (Vulkan is zero-to-one, reverse-Z) and the camera
-        //forward axis so the fragment shader can emit depth in the same scale as the shared buffer.
-        var baseProjection = matrices.projection();
-        float baseProjM22 = baseProjection.m22();
-        float baseProjM32 = baseProjection.m32();
-        float baseProjM23 = baseProjection.m23();
-        var modelView = matrices.modelView();
-        float forwardX = -modelView.m02();
-        float forwardY = -modelView.m12();
-        float forwardZ = -modelView.m22();
-        double cameraX = camera.x, cameraY = camera.y, cameraZ = camera.z;
-        if (VoxyCommon.IS_MINE_IN_ABYSS) {
-            int sector = (((int) Math.floor(cameraX) >> 4) + 512) >> 10;
-            cameraX -= sector << 14;
-            cameraY += (16 + (256 - 32 - sector * 30)) * 16;
-        }
-        if (Math.abs(baseProjM23 + 1.0f) > 1.0e-4f && VOXY_DEPTH_WARNING.compareAndSet(false, true)) {
-            Logger.warn("Voxy native depth: unexpected base projection w coefficient C=" + baseProjM23 + " (expected -1), depth compatibility assumes C=-1");
-        }
-        this.nativeRenderer.render(pass, mvp, cameraX, cameraY, cameraZ, fogParameters,
-                baseProjM22, baseProjM32, forwardX, forwardY, forwardZ, voxyProjection.m11());
-    }
-
     public Viewport<?> setupViewport(Matrix4fc vanillaProjection, Matrix4fc modelView, FogParameters fogParameters, int width, int height, double cameraX, double cameraY, double cameraZ) {
-        if (this.nativeRenderer != null) {
-            return null;
-        }
         var viewport = this.getViewport();
         if (viewport == null) {
             return null;
@@ -705,7 +508,6 @@ public class VoxyRenderSystem {
     }
 
     private boolean frexStillHasWork() {
-        if (this.nativeRenderer != null) return false;
         if (!VoxyClient.isFrexActive()) {
             return false;
         }
@@ -723,17 +525,13 @@ public class VoxyRenderSystem {
     }
 
     public Viewport<?> getViewport() {
-        if (this.nativeRenderer != null || IrisUtil.irisShadowActive()) {
+        if (IrisUtil.irisShadowActive()) {
             return null;
         }
         return this.viewportSelector.getViewport();
     }
 
     public void addDebugInfo(List<String> debug) {
-        if (this.nativeRenderer != null) {
-            this.nativeRenderer.addDebugInfo(debug);
-            return;
-        }
         debug.add("Buf/Tex [#/Mb]: [" + GlBuffer.getCount() + "/" + (GlBuffer.getTotalSize()/1_000_000) + "],[" + GlTexture.getCount() + "/" + (GlTexture.getEstimatedTotalSize()/1_000_000)+"]");
         {
             this.modelService.addDebugData(debug);
@@ -752,21 +550,6 @@ public class VoxyRenderSystem {
     }
 
     public void shutdown() {
-        if (this.nativeRenderer != null) {
-            try {
-                this.worldIn.setDirtyCallback(null);
-                this.worldIn.getMapper().setBiomeCallback(null);
-                this.worldIn.getMapper().setStateCallback(null);
-                this.nativeRenderer.close();
-                if (this.renderGen != null) this.renderGen.shutdown();
-                if (this.modelService != null) this.modelService.shutdown();
-            } catch (Exception e) {
-                Logger.error("Error shutting down native Vulkan renderer", e);
-            }
-            this.worldIn.releaseRef();
-            Logger.info("Render shutdown completed");
-            return;
-        }
         Logger.info("Flushing download stream");
         DownloadStream.INSTANCE.flushWaitClear();
         Logger.info("Shutting down rendering");

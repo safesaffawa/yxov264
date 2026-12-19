@@ -66,10 +66,6 @@ public abstract class MixinDefaultChunkRenderer extends ShaderChunkRenderer {
         if (renderPass == DefaultTerrainRenderPasses.CUTOUT) {
             var renderer = IVoxyRenderSystemHolder.getNullable();
             if (renderer != null) {
-                if (renderer.isNativeVulkanBackend()) {
-                    renderer.renderNative(matrices, fogParameters, camera, pass);
-                    return;
-                }
                 Viewport<?> viewport = null;
                 var target = renderPass.getTarget();
                 if (IrisUtil.USED_IRIS_VIEWPORT) {

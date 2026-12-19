@@ -122,8 +122,6 @@ public class ModelFactory {
 
     private final Mapper mapper;
     private final ModelStore storage;
-    private final @Nullable NativeModelStorage nativeStorage;
-    private volatile boolean bakeryReady;
 
     private final ConcurrentLinkedDeque<BlockBake> bakeQueue = new ConcurrentLinkedDeque<>();
 
@@ -135,22 +133,10 @@ public class ModelFactory {
     //TODO: NOTE!!! is it worth even uploading as a 16x16 texture, since automatic lod selection... doing 8x8 textures might be perfectly ok!!!
     // this _quarters_ the memory requirements for the texture atlas!!! WHICH IS HUGE saving
     public ModelFactory(Mapper mapper, ModelStore storage) {
-        this(mapper, storage, null);
-    }
-
-    public ModelFactory(Mapper mapper, NativeModelStorage nativeStorage) {
-        this(mapper, null, nativeStorage);
-    }
-
-    private ModelFactory(Mapper mapper, @Nullable ModelStore storage, @Nullable NativeModelStorage nativeStorage) {
         this.mapper = mapper;
         this.storage = storage;
-        this.nativeStorage = nativeStorage;
         this.bakery2 = new SoftwareModelTextureBakery();
-        if (storage != null) {
-            this.bakery2.setupTexture();
-            this.bakeryReady = true;
-        }
+        this.bakery2.setupTexture();
 
         this.rasterUV = false;
 
@@ -318,17 +304,7 @@ public class ModelFactory {
         this.biomeQueue.add(biome);
     }
 
-    public boolean isBakeryReady() {
-        return this.bakeryReady;
-    }
-
-    public void setNativeSamplerTexture(int[] pixels, int width, int height) {
-        this.bakery2.setSamplerTexture(pixels, width, height);
-        this.bakeryReady = true;
-    }
-
     public boolean processAllThings() {
-        if (!this.bakeryReady) return false;
         var biomeEntry = this.biomeQueue.poll();
         while (biomeEntry != null) {
             var biomeRegistry = Minecraft.getInstance().level.registryAccess().lookupOrThrow(Registries.BIOME);
@@ -351,15 +327,6 @@ public class ModelFactory {
         var upload = this.uploadResults.poll();
         if (upload==null) return;
 
-        if (this.nativeStorage != null) {
-            do {
-                upload.uploadNative(this.nativeStorage);
-                upload.free();
-                upload = this.uploadResults.poll();
-            } while (upload != null);
-            return;
-        }
-
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
         glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
@@ -374,7 +341,6 @@ public class ModelFactory {
 
     private interface ResultUploader {
         void upload(ModelStore store);
-        void uploadNative(NativeModelStorage store);
         void free();
     }
 
@@ -395,19 +361,6 @@ public class ModelFactory {
 
         public void upload(ModelStore store) {//Uploads and resets for reuse
             this.upload(store.modelBuffer, store.modelColourBuffer, store.textures);
-        }
-
-        @Override
-        public void uploadNative(NativeModelStorage store) {
-            store.uploadModel(this.modelId, this.model.address, this.texture.address, this.biomeUploadIndex,
-                    this.biomeUpload == null ? 0L : this.biomeUpload.address,
-                    this.biomeUpload == null ? 0 : (int) (this.biomeUpload.size / 4));
-            this.biomeUploadIndex = -1;
-            if (this.biomeUpload != null) {
-                this.biomeUpload.free();
-                this.biomeUpload = null;
-            }
-            this.modelId = -1;
         }
 
         public void upload(GlBuffer modelBuffer, GlBuffer colourBuffer, GlTexture atlas) {//Uploads and resets for reuse
@@ -679,15 +632,6 @@ public class ModelFactory {
         metadata |= ((long)getBlockLightEmission(blockState))<<(48+7);
 
         this.metadataCache[modelId] = metadata;
-        if (this.nativeStorage != null) {
-            String stateName = blockState.toString();
-            if (modelId <= 10 || stateName.contains("grass_block") || stateName.contains("stone") || stateName.contains("oak_leaves")
-                    || stateName.contains("water") || stateName.contains("dirt") || stateName.contains("oak_log")) {
-                Logger.info("Voxy native model " + modelId + " = " + stateName + " metadata=0x" + Long.toHexString(metadata)
-                        + " tint=0x" + Integer.toHexString(tintSources == null ? -1 : entry.tintingColour));
-            }
-        }
-
         uploadPtr += 4*6;
         //Have 40 bytes free for remaining model data
         // todo: put in like the render layer type ig? along with colour resolver info
@@ -775,12 +719,6 @@ public class ModelFactory {
 
         public void upload(ModelStore store) {
             this.upload(store.modelBuffer, store.modelColourBuffer);
-        }
-
-        @Override
-        public void uploadNative(NativeModelStorage store) {
-            store.uploadBiomeData(this.biomeColourBuffer.address, (int) (this.biomeColourBuffer.size / 4),
-                    this.modelBiomeIndexPairs.address, (int) (this.modelBiomeIndexPairs.size / 8));
         }
 
         public void upload(GlBuffer modelBuffer, GlBuffer modelColourBuffer) {

@@ -14,7 +14,6 @@ public class ModelBakerySubsystem {
     // basicly solves all the render stutter due to the baking
 
     private final ModelStore storage;
-    private final NativeModelStorage nativeStorage;
     public final ModelFactory factory;
     private final Mapper mapper;
 
@@ -22,23 +21,12 @@ public class ModelBakerySubsystem {
     private volatile boolean isRunning = true;
     private volatile Throwable processingThreadException;
     public ModelBakerySubsystem(Mapper mapper) {
-        this(mapper, false);
-    }
-
-    public ModelBakerySubsystem(Mapper mapper, boolean nativeMode) {
         this.mapper = mapper;
-        if (nativeMode) {
-            this.storage = null;
-            this.nativeStorage = new NativeModelStorage();
-            this.factory = new ModelFactory(mapper, this.nativeStorage);
-        } else {
-            this.storage = new ModelStore();
-            this.nativeStorage = null;
-            this.factory = new ModelFactory(mapper, this.storage);
-        }
+        this.storage = new ModelStore();
+        this.factory = new ModelFactory(mapper, this.storage);
         this.processingThread = new Thread(()->{//TODO replace this with something good/integrate it into the async processor so that we just have less threads overall
             while (this.isRunning) {
-                while (this.factory.isBakeryReady() && this.factory.processAllThings());
+                while (this.factory.processAllThings());
                 LockSupport.park();
             }
         }, "Model factory processor");
@@ -70,20 +58,7 @@ public class ModelBakerySubsystem {
         }
 
         this.factory.free();
-        if (this.storage != null) this.storage.free();
-    }
-
-    public NativeModelStorage getNativeStorage() {
-        return this.nativeStorage;
-    }
-
-    public void setNativeAtlasPixels(int[] pixels, int width, int height) {
-        this.factory.setNativeSamplerTexture(pixels, width, height);
-        LockSupport.unpark(this.processingThread);
-    }
-
-    public void unparkProcessor() {
-        LockSupport.unpark(this.processingThread);
+        this.storage.free();
     }
 
     //This is on this side only and done like this as only worker threads call this code
