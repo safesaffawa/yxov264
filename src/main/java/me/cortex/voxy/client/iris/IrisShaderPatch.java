@@ -8,7 +8,6 @@ import it.unimi.dsi.fastutil.ints.Int2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
-import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.client.mixin.iris.DepthTransformerAccessor;
 import me.cortex.voxy.common.Logger;
 import net.irisshaders.iris.shaderpack.ShaderPack;
@@ -264,9 +263,7 @@ public class IrisShaderPatch {
     }
 
     public boolean emitToVanillaDepth() {
-        //Packs on the compatibility path do not receive the VOXY standard-shader hook, so expose Voxy's depth
-        //through the vanilla depth buffer; packs on the full path keep their own LOD-depth decision.
-        return !IrisUtil.useFullStandardVoxyPath() || !this.patchData.excludeLodsFromVanillaDepth;
+        return !this.patchData.excludeLodsFromVanillaDepth;
     }
 
     public float[] getRenderScale() {

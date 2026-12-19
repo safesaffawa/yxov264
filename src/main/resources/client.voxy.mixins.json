@@ -10,7 +10,6 @@
     "iris.IrisRenderingPipelineAccessor",
     "iris.MixinIncludeProcessor",
     "iris.MixinIris",
-    "iris.MixinIrisShaderPackLoad",
     "iris.MixinIrisRenderingPipeline",
     "iris.MixinIrisSamplers",
     "iris.MixinLevelRenderer",
