@@ -288,13 +288,6 @@ public class ModelFactory {
         if (bake.state.is(BlockTags.LEAVES)) {
             layer = ChunkSectionLayer.SOLID;
         }
-        if (bake.state.is(Blocks.ICE) || bake.state.is(Blocks.FROSTED_ICE)) {
-            // Frozen water can otherwise stack the ice top, ice bottom and water top as
-            // separate translucent LOD layers. Voxy's translucent pass does not sort them,
-            // so the per-quad blend order shows up as a grey mosaic on distant ice.
-            // Baking LOD ice solid lets it occlude the water faces underneath.
-            layer = ChunkSectionLayer.SOLID;
-        }
         if (layer == null) {
             layer = ChunkSectionLayer.SOLID;
         }
@@ -576,6 +569,17 @@ public class ModelFactory {
 
             if (occludesFace) {
                 occludesFace &= ((float)writeCount)/(MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE) > 0.9;// only occlude if the face covers more than 90% of the face
+            }
+            if (faceCoversFullBlock && face == Direction.DOWN.ordinal()
+                    && (blockState.is(Blocks.ICE) || blockState.is(Blocks.FROSTED_ICE))) {
+                // Keep LOD ice translucent, but let its hidden underside occlude the water
+                // surface below it so frozen water does not blend three translucent layers.
+                occludesFace = true;
+            } else if (faceCoversFullBlock && face == Direction.UP.ordinal()
+                    && blockState.is(Blocks.WATER)) {
+                // The matching water-top face is hidden by the ice above; culling it also
+                // culls the ice underside, leaving one translucent ice top layer.
+                occludesFace = true;
             }
             metadata |= occludesFace?1:0;
             fullyOpaque &= occludesFace;
