@@ -33,6 +33,10 @@ public class DepthFramebuffer {
     }
 
     public boolean resize(int width, int height) {
+        return this.resize(width, height, true);
+    }
+
+    public boolean resize(int width, int height, boolean verify) {
         if (this.depthBuffer == null || this.depthBuffer.getWidth() != width || this.depthBuffer.getHeight() != height) {
             if (this.depthBuffer != null) {
                 this.depthBuffer.free();
@@ -41,7 +45,10 @@ public class DepthFramebuffer {
             this.depthBuffer = new GlTexture().store(this.depthType, 1, width, height);
             //glTextureParameteri(this.depthBuffer.id, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             //glTextureParameteri(this.depthBuffer.id, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            this.framebuffer.bind(this.getDepthAttachmentType(), this.depthBuffer).verify();
+            this.framebuffer.bind(this.getDepthAttachmentType(), this.depthBuffer);
+            if (verify) {
+                this.framebuffer.verify();
+            }
             return true;
         }
         return false;

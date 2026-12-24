@@ -35,6 +35,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     private final FullscreenBlit shaderDepthHackFixTransformBlit;
 
     private final GlBuffer shaderUniforms;
+    private int framebufferWidth = -1;
+    private int framebufferHeight = -1;
 
     public IrisVoxyRenderPipeline(RenderProperties properties, IrisVoxyRenderPipelineData data, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier) {
         super(properties, nodeManager, nodeCleaner, traversal, frexSupplier, data.shouldDeferTranslucency());
@@ -123,8 +125,21 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
 
     @Override
     protected int setup(Viewport<?> viewport, int sourceDepthTexture, int srcWidth, int srcHeight) {
-        this.fb.resize(viewport.width, viewport.height);
-        this.fbTranslucent.resize(viewport.width, viewport.height);
+        boolean targetsChanged = this.data.refreshDrawTargets();
+        boolean sizeChanged = viewport.width != this.framebufferWidth || viewport.height != this.framebufferHeight;
+        if (targetsChanged || sizeChanged) {
+            this.framebufferWidth = viewport.width;
+            this.framebufferHeight = viewport.height;
+            // Iris recreates its render targets when the window or pack resolution changes. Reattach
+            // depth and colour targets as a set; verifying after resizing depth but before replacing
+            // the colour attachments would fail because the two sides have different sizes.
+            this.fb.resize(viewport.width, viewport.height, false);
+            this.fbTranslucent.resize(viewport.width, viewport.height, false);
+            this.initFramebuffers();
+        } else {
+            this.fb.resize(viewport.width, viewport.height);
+            this.fbTranslucent.resize(viewport.width, viewport.height);
+        }
 
         if (false) {//TODO: only do this if shader specifies
             //Clear the colour component

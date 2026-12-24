@@ -119,15 +119,21 @@ public class IrisVoxyRenderPipelineData {
     }
 
     /**
-     * Iris can recreate render target GPU textures while its pipeline object stays alive.
-     * Refresh the cached GL texture names before the Voxy pipeline is rebuilt, otherwise the
-     * framebuffer attachments can point at deleted texture names.
+     * Iris can recreate render target GPU textures while its pipeline object stays alive (for
+     * example when the window or resolution changes). Refresh the cached GL texture names so
+     * Voxy's framebuffer attachments do not keep pointing at deleted texture names. Returns
+     * whether any draw target changed, allowing the caller to reattach the framebuffers.
      */
-    public void refreshDrawTargets() {
+    public boolean refreshDrawTargets() {
         RenderTargets renderTargets = ((IrisRenderingPipelineAccessor) this.irisPipeline).getRenderTargets();
         var flipped = this.irisPipeline.getFlippedAfterPrepare();
-        this.opaqueDrawTargets = getDrawBuffers(this.opaqueTargetIndices, flipped, renderTargets);
-        this.translucentDrawTargets = getDrawBuffers(this.translucentTargetIndices, flipped, renderTargets);
+        int[] opaqueTargets = getDrawBuffers(this.opaqueTargetIndices, flipped, renderTargets);
+        int[] translucentTargets = getDrawBuffers(this.translucentTargetIndices, flipped, renderTargets);
+        boolean changed = !Arrays.equals(this.opaqueDrawTargets, opaqueTargets)
+                || !Arrays.equals(this.translucentDrawTargets, translucentTargets);
+        this.opaqueDrawTargets = opaqueTargets;
+        this.translucentDrawTargets = translucentTargets;
+        return changed;
     }
 
     private static int[] getDrawBuffers(int[] targets, ImmutableSet<Integer> stageWritesToAlt, RenderTargets rt) {
