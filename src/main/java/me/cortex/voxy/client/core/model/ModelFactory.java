@@ -27,6 +27,7 @@ import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -285,6 +286,13 @@ public class ModelFactory {
             layer = ChunkSectionLayer.CUTOUT;
         }
         if (bake.state.is(BlockTags.LEAVES)) {
+            layer = ChunkSectionLayer.SOLID;
+        }
+        if (bake.state.is(Blocks.ICE) || bake.state.is(Blocks.FROSTED_ICE)) {
+            // Frozen water can otherwise stack the ice top, ice bottom and water top as
+            // separate translucent LOD layers. Voxy's translucent pass does not sort them,
+            // so the per-quad blend order shows up as a grey mosaic on distant ice.
+            // Baking LOD ice solid lets it occlude the water faces underneath.
             layer = ChunkSectionLayer.SOLID;
         }
         if (layer == null) {
